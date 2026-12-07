@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>关键词热榜</title>
+<link rel="stylesheet" href="/ct-kit.css">
+<link rel="stylesheet" href="/app.css">
+<style>
+  body { overflow: auto; padding: 18px; }
+  .kw-row { display: flex; gap: 8px; margin-bottom: 12px; }
+  .kw-row .ct-input { flex: 1; }
+  .kw-item { padding: 10px 12px; border-radius: 14px; background: var(--bg-secondary); margin-bottom: 8px; }
+  .kw-item b { font-size: 12px; color: var(--text-secondary); }
+  .kw-item p { margin: 4px 0 0; font-size: 13px; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<div class="ct-card">
+  <div class="ct-title">关键词热榜（示例插件）</div>
+  <div class="kw-row">
+    <input class="ct-input" id="kw" placeholder="输入关键词，例如 显卡 / 备案 / 模型">
+    <button class="ct-btn ct-btn-primary" id="go">查</button>
+  </div>
+  <div class="ct-hint" id="hint">本插件运行在沙箱 iframe 里，只能通过 postMessage 桥向宿主要数据；manifest 里只声明了 hits 权限。</div>
+  <div id="list"></div>
+</div>
+<script>
+document.documentElement.dataset.theme =
+  new URLSearchParams(location.search).get('theme') || 'light';
+
+let seq = 0;
+const pending = new Map();
+addEventListener('message', (e) => {
+  const d = e.data || {};
+  if (d.qq !== 1 || !pending.has(d.id)) return;
+  const p = pending.get(d.id);
+  pending.delete(d.id);
+  if (d.ok) p.resolve(d.data); else p.reject(new Error(d.error || '桥调用失败'));
+});
+function qq(method, params) {
+  const id = ++seq;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    parent.postMessage({ qq: 1, id, method, params }, '*');
+    setTimeout(() => { if (pending.delete(id)) reject(new Error('桥调用超时')); }, 20000);
+  });
+}
+
+const list = document.getElementById('list');
+const hint = document.getElementById('hint');
+async function run() {
+  const kw = document.getElementById('kw').value.trim();
+  if (!kw) return;
+  hint.textContent = '查询中…';
+  list.innerHTML = '';
+  try {
+    const rows = await qq('hits', { q: kw, days: 30, min: 0 });
+    hint.textContent = `近 30 天精品库命中 ${rows.length} 条`;
+    for (const r of rows.slice(0, 20)) {
+      const item = document.createElement('div');
+      item.className = 'kw-item';
+      const b = document.createElement('b');
+      b.textContent = `${r.gname || r.name || ''} · ${r.who || ''} · ${r.score} 分`;
+      const p = document.createElement('p');
+      p.textContent = r.text || '';
+      item.append(b, p);
+      list.append(item);
+    }
+    if (!rows.length) hint.textContent = '没有命中，换个词或放宽时间。';
+  } catch (e) {
+    hint.textContent = '失败：' + e.message;
+  }
+}
+document.getElementById('go').onclick = run;
+document.getElementById('kw').onkeydown = (e) => { if (e.key === 'Enter') run(); };
+</script>
+</body>
+</html>

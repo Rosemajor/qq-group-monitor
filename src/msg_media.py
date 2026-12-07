@@ -1,0 +1,1275 @@
+"""从 QQ 原始消息元素提取图片/视频/语音元数据，并关联本机缓存与转写记录。"""
+
+import base64
+import hashlib
+import json
+import mmap
+import os
+import re
+import shutil
+import sqlite3
+import sqlcipher3
+import struct
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import rules
+import qq_paths
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = os.path.join(os.path.dirname(HERE), "work")
+DB = os.path.join(WORK, "qqchat.sqlite")
+LEGACY_MEDIA_DIR = os.path.join(WORK, "media")
+PIC = qq_paths.pic_dir()
+EMOJI_PIC = qq_paths.emoji_pic_dir()
+PTT = qq_paths.ptt_dir()
+RAW_DB = os.path.join(WORK, "enc_nt_msg.db")
+RAW_STATE = os.path.join(WORK, "raw_msg_state.json")
+FTS_DB = os.path.join(WORK, "snap", "group_msg_fts.db")
+FILES_DB = os.path.join(WORK, "snap", "files_in_chat.db")
+QQ_DATA = qq_paths.data_dir()
+MARKERS = re.compile(r"\[(图片|视频|文件|语音|表情)\]")
+KINDS = {2: "image", 3: "audio", 4: "video", 5: "file", 16: "voice"}
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+RAW_DB_ERRORS = (sqlite3.DatabaseError, sqlcipher3.dbapi2.DatabaseError, MemoryError)
+
+
+def refresh_paths():
+    """配置改了 QQ 目录后由监控/面板调用；测试里直接 patch 常量，不需要它。"""
+    global PIC, EMOJI_PIC, PTT, QQ_DATA
+    PIC = qq_paths.pic_dir()
+    EMOJI_PIC = qq_paths.emoji_pic_dir()
+    PTT = qq_paths.ptt_dir()
+    QQ_DATA = qq_paths.data_dir()
+
+
+def pic_roots():
+    return tuple(root for root in (PIC, EMOJI_PIC) if root)
+
+
+def ensure_schema(conn):
+    cols = {r[1] for r in conn.execute("pragma table_info(msg)")}
+    if "srcid" not in cols:
+        conn.execute("alter table msg add column srcid integer")
+    cols = {r[1] for r in conn.execute("pragma table_info(media)")}
+    if "md5" not in cols:
+        conn.execute("alter table media add column md5 text")
+    if "path" not in cols:
+        conn.execute("alter table media add column path text")
+    conn.execute("create index if not exists media_md5 on media(md5)")
+    conn.execute("create index if not exists msg_srcid on msg(srcid)")
+    if {"code", "ts"}.issubset(cols):
+        conn.execute("create index if not exists msg_code_ts on msg(code,ts desc)")
+    conn.execute("""create table if not exists pic_index(
+        md5 text primary key, path text, mtime integer, bytes integer, ext text)""")
+    pic_cols = {r[1] for r in conn.execute("pragma table_info(pic_index)")}
+    if "quality" not in pic_cols:
+        conn.execute("alter table pic_index add column quality integer default 0")
+    conn.execute("""create table if not exists msg_media(
+        rowid integer, idx integer, kind text, name text, md5 text, sha1 text,
+        bytes integer, width integer, height integer, hash text,
+        primary key(rowid, idx))""")
+    conn.execute("create index if not exists msg_media_hash on msg_media(hash)")
+    conn.execute("""create table if not exists msg_voice(
+        rowid integer primary key, md5 text, path text, sha256 text,
+        duration integer default 0, status text not null default 'pending',
+        text text not null default '', error text not null default '', updated integer not null default 0)""")
+    conn.execute("create index if not exists msg_voice_sha on msg_voice(sha256,status)")
+    conn.execute("create index if not exists msg_voice_pending on msg_voice(status,updated)")
+    conn.execute("""create table if not exists media_cursor(
+        source text primary key, seq integer not null default 0)""")
+    conn.execute("""create table if not exists media_retry(
+        rowid integer primary key, updated integer not null default 0)""")
+    conn.commit()
+
+
+def pic_stem(name):
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    m = re.fullmatch(r"([0-9a-fA-F]{32})(?:_(?:0|720))?", stem)
+    if m:
+        return m.group(1).lower()
+    m = re.fullmatch(r"\{?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}?", stem)
+    return m.group(1).replace("-", "").lower() if m else ""
+
+
+def index_pic_file(conn, path, st=None):
+    md5 = pic_stem(path)
+    if not md5:
+        return False
+    st = st or os.stat(path)
+    parts = path.replace("/", "\\").split("\\")
+    quality = 0
+    if "Ori" in parts:
+        quality = 4
+    elif "OriTemp" in parts:
+        quality = 3
+    elif "Thumb" in parts:
+        quality = 2 if "_0." in path or path.endswith("_0") else 1
+    conn.execute("""insert into pic_index(md5,path,mtime,bytes,ext,quality) values(?,?,?,?,?,?)
+        on conflict(md5) do update set path=excluded.path,mtime=excluded.mtime,
+        bytes=excluded.bytes,ext=excluded.ext,quality=excluded.quality
+        where excluded.quality>pic_index.quality
+           or (excluded.quality=pic_index.quality and excluded.mtime>pic_index.mtime)""",
+        (md5, path, int(st.st_mtime), int(st.st_size), os.path.splitext(path)[1].lower(), quality))
+    return True
+
+
+def index_pic_names(conn):
+    ensure_schema(conn)
+    total = pending = 0
+    for root in pic_roots():
+        if not os.path.isdir(root):
+            continue
+        for month in sorted(os.listdir(root)):
+            for sub in ("Ori", "OriTemp", "Thumb", "ThumbTemp"):
+                folder = os.path.join(root, month, sub)
+                if not os.path.isdir(folder):
+                    continue
+                for ent in os.scandir(folder):
+                    try:
+                        if not ent.is_file():
+                            continue
+                        if index_pic_file(conn, ent.path, ent.stat()):
+                            total += 1
+                            pending += 1
+                    except OSError:
+                        continue
+                    if pending >= 2000:
+                        conn.commit()
+                        pending = 0
+    conn.commit()
+    return total
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def media_dir():
+    return rules.cache_paths()["media"]
+
+
+def media_file_path(hash_value, ext, stored_path=""):
+    name = hash_value + ext
+    candidates = []
+    if stored_path:
+        candidates.append(stored_path)
+    candidates.append(os.path.join(media_dir(), hash_value[:2], name))
+    candidates.append(os.path.join(LEGACY_MEDIA_DIR, hash_value[:2], name))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+def media_add_path(conn, path, md5="", count_copy=False):
+    st = os.stat(path)
+    h = md5.lower() if re.fullmatch(r"[0-9a-f]{32}", md5 or "") else sha256_file(path)
+    row = conn.execute("select hash from media where hash=?", (h,)).fetchone()
+    if row:
+        conn.execute("""update media set copies=copies+?,mtime=max(mtime,?),
+            md5=coalesce(nullif(md5,''),?) where hash=?""",
+            (1 if count_copy else 0, int(st.st_mtime), md5 or None, h))
+        return h
+    ext = os.path.splitext(path)[1].lower() or ".jpg"
+    dst_dir = os.path.join(media_dir(), h[:2])
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, h + ext)
+    if not os.path.exists(dst):
+        try:
+            os.link(path, dst)
+        except OSError:
+            shutil.copy2(path, dst)
+    conn.execute("""insert or replace into media(hash,ext,bytes,copies,mtime,src,md5,path)
+        values(?,?,?,?,?,?,?,?)""", (h, ext, st.st_size, 1, int(st.st_mtime), path, md5 or None, dst))
+    return h
+
+
+def find_qq_voice(md5, ts):
+    """只查本机 QQ 已缓存的 AMR；查不到就留 missing，绝不触发网络下载。"""
+    if not re.fullmatch(r"[0-9a-f]{32}", md5 or ""):
+        return ""
+    if not os.path.isdir(PTT):
+        return ""
+    months = {time.strftime("%Y-%m", time.localtime(ts)), time.strftime("%Y-%m", time.localtime())}
+    for month in months:
+        for folder in ("Ori", "OriTemp", "Thumb", "ThumbTemp"):
+            for ext in (".amr", ".silk", ""):
+                path = os.path.join(PTT, month, folder, md5 + ext)
+                if os.path.isfile(path):
+                    return path
+    return ""
+
+
+def find_qq_image(md5, name, ts):
+    if not md5:
+        return ""
+    ext = os.path.splitext(name or "")[1].lower()
+    if ext not in IMG_EXTS:
+        ext = ".jpg"
+    months = set()
+    try:
+        message_month = time.localtime(ts)
+        current_month = time.localtime()
+        for year, month in ((message_month.tm_year, message_month.tm_mon - 1),
+                            (message_month.tm_year, message_month.tm_mon),
+                            (message_month.tm_year, message_month.tm_mon + 1),
+                            (current_month.tm_year, current_month.tm_mon)):
+            months.add(time.strftime("%Y-%m", time.localtime(time.mktime(
+                (year, month, 1, 0, 0, 0, 0, 0, -1)))))
+    except (OSError, OverflowError, ValueError):
+        pass
+    for month in sorted(months, reverse=True):
+        for root in pic_roots():
+            for suffix in (ext, ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+                for rel in (("Ori", md5 + suffix), ("OriTemp", md5 + suffix),
+                            ("Thumb", md5 + "_0." + suffix.lstrip(".")),
+                            ("Thumb", md5 + "_720." + suffix.lstrip("."))):
+                    p = os.path.join(root, month, rel[0], rel[1])
+                    if os.path.isfile(p):
+                        return p
+            p = os.path.join(root, month, "ThumbTemp", md5 + "_0")
+            if os.path.isfile(p):
+                return p
+    return ""
+
+
+def resolve_image(conn, md5, name, ts, path=""):
+    if path:
+        candidate = os.path.realpath(path)
+        local = False
+        for root in pic_roots():
+            try:
+                if os.path.commonpath([os.path.normcase(os.path.realpath(root)),
+                                       os.path.normcase(candidate)]) == os.path.normcase(os.path.realpath(root)):
+                    local = True
+                    break
+            except ValueError:
+                continue
+        if local and os.path.isfile(candidate):
+            try:
+                index_pic_file(conn, candidate)
+                return media_add_path(conn, candidate, md5)
+            except OSError:
+                pass
+    if not md5:
+        return None
+    row = conn.execute("select hash from media where md5=? order by mtime desc limit 1", (md5,)).fetchone()
+    if row:
+        return row[0]
+    row = conn.execute("select path from pic_index where md5=?", (md5,)).fetchone()
+    path = row[0] if row else ""
+    if not path or not os.path.isfile(path):
+        path = find_qq_image(md5, name, ts)
+    if not path:
+        return None
+    try:
+        index_pic_file(conn, path)
+        return media_add_path(conn, path, md5)
+    except OSError:
+        return None
+
+
+def _safe_qq_path(value):
+    base = qq_paths.storage_root()
+    if not value or not base or not QQ_DATA:
+        return ""
+    candidate = os.path.realpath(os.path.join(base, str(value).lstrip("\\/")))
+    root = os.path.realpath(QQ_DATA)
+    try:
+        local = os.path.commonpath([os.path.normcase(root), os.path.normcase(candidate)]) == os.path.normcase(root)
+    except ValueError:
+        local = False
+    return candidate if local and os.path.isfile(candidate) else ""
+
+
+def _media_md5(value, name):
+    if value:
+        try:
+            raw = base64.b64decode(value, validate=True)
+            if len(raw) == 16:
+                return raw.hex()
+        except (ValueError, TypeError):
+            pass
+    return pic_stem(name)
+
+
+def _attach_files_row(conn, row, rowid, ts):
+    mid, code, ts, uid, typ, name, size, md5_value, local_path, seq = row
+    kind = {2: "image", 3: "video", 4: "voice", 5: "file"}.get(typ)
+    if not kind:
+        return False
+    md5 = _media_md5(md5_value, name)
+    name = os.path.basename(name or "")
+    if kind == "voice":
+        path = find_qq_voice(md5, ts)
+        status = "pending" if path else "missing"
+        conn.execute("""insert into msg_voice(rowid,md5,path,duration,status,text,updated)
+            values(?,?,?,0,?,'',?)
+            on conflict(rowid) do update set md5=excluded.md5,
+            path=case when excluded.path<>'' then excluded.path else msg_voice.path end,
+            status=case when msg_voice.status in ('done','error') then msg_voice.status else excluded.status end,
+            updated=excluded.updated""",
+            (rowid, md5, path, status, int(time.time())))
+        return True
+    if conn.execute("""select 1 from msg_media where rowid=? and kind=? and name=?
+        and coalesce(md5,'')=?""", (rowid, kind, name, md5)).fetchone():
+        return False
+    idx = conn.execute("select coalesce(max(idx),-1)+1 from msg_media where rowid=?", (rowid,)).fetchone()[0]
+    media_hash = None
+    if kind == "image":
+        path = _safe_qq_path(local_path)
+        media_hash = resolve_image(conn, md5, name, ts, path)
+    conn.execute("""insert or replace into msg_media
+        (rowid,idx,kind,name,md5,sha1,bytes,width,height,hash) values(?,?,?,?,?,?,?,0,0,?)""",
+        (rowid, idx, kind, name, md5, "", int(size or 0), media_hash))
+    return True
+
+
+def _files_rows_by_ids(raw, ids):
+    marks = ",".join("?" for _ in ids)
+    columns = '"40001","40027","40050","40020","45002","45402","45405","45406","45403","45001"'
+    try:
+        return raw.execute(f"select {columns} from files_in_chat_table where \"40001\" in ({marks})",
+                           ids).fetchall()
+    except (sqlite3.DatabaseError, sqlcipher3.dbapi2.DatabaseError):
+        rows = []
+        for mid in ids:
+            try:
+                row = raw.execute(f"select {columns} from files_in_chat_table where \"40001\"=?", (mid,)).fetchone()
+                if row:
+                    rows.append(row)
+            except (sqlite3.DatabaseError, sqlcipher3.dbapi2.DatabaseError):
+                continue
+        return rows
+
+
+def _validate_files(path):
+    from snapshot import open_enc
+
+    conn = open_enc(path, readonly=True)
+    conn.execute("pragma query_only=on")
+    try:
+        return bool(conn.execute("select count(*) from sqlite_master where type='table' and name='files_in_chat_table'").fetchone()[0])
+    except (sqlite3.DatabaseError, sqlcipher3.dbapi2.DatabaseError):
+        return False
+    finally:
+        conn.close()
+
+
+def sync_files_media(conn, groups, mappings=(), initial_days=14,
+                     max_rows=1000, max_seconds=6.0):
+    """从 6MB 级媒体索引增量关联图片/视频/语音/文件，并补入纯媒体消息。"""
+    from snapshot import open_enc, sync_snapshot
+
+    ensure_schema(conn)
+    groups = {int(g) for g in groups if str(g).isdigit()}
+    if not groups:
+        return {"scanned": 0, "attached": 0, "inserted": 0, "rowids": [], "snapshot_secs": 0.0,
+                "processed": 0, "more": False}
+    path, snap = sync_snapshot("files_in_chat.db", validate=_validate_files)
+    raw = open_enc(path, readonly=True)
+    raw.execute("pragma query_only=on")
+    attached = 0
+    inserted_rows = []
+    started = time.time()
+    processed = 0
+    more = False
+    try:
+        by_srcid = {mid: rowid for rowid, mid, _ts, _text in mappings if mid}
+        ids = list(by_srcid)[:500]
+        for start in range(0, len(ids), 200):
+            for row in _files_rows_by_ids(raw, ids[start:start + 200]):
+                if row[1] in groups and _attach_files_row(conn, row, by_srcid[row[0]], row[2]):
+                    attached += 1
+        state = conn.execute("select seq from media_cursor where source='files_in_chat'").fetchone()
+        cursor = state[0] if state else 0
+        cutoff = time.time() - initial_days * 86400
+        columns = '"40001","40027","40050","40020","45002","45406","45402","45405","45403","45001"'
+        more = time.time() - started >= max_seconds
+        while not more and processed < max_rows:
+            limit = min(1000, max_rows - processed)
+            rows = raw.execute(f"""select {columns} from files_in_chat_table
+                where "45001">? order by "45001" limit ?""", (cursor, limit)).fetchall()
+            if not rows:
+                break
+            handled = 0
+            for row in rows:
+                mid, code, ts, uid, typ, md5_value, name, size, local_path, seq = row
+                if code not in groups or not mid:
+                    handled += 1
+                    processed += 1
+                else:
+                    if not state and ts < cutoff:
+                        handled += 1
+                        processed += 1
+                    else:
+                        found = conn.execute("select rowid from msg where srcid=?", (mid,)).fetchone()
+                        if found:
+                            rowid = found[0]
+                        else:
+                            marker = {2: "[图片]", 3: "[视频]", 4: "[语音]", 5: "[文件]"}.get(typ, "[文件]")
+                            text = marker + (os.path.basename(name or "") if typ == 5 else "")
+                            rowid = mid
+                            if conn.execute("select 1 from msg where rowid=?", (rowid,)).fetchone():
+                                rowid = -mid
+                            conn.execute("""insert or replace into msg
+                                (rowid,code,ts,uid,sender,kind,sub,text,extra,srcid)
+                                values(?,?,?,?,'',0,0,?,'',?)""", (rowid, code, ts, uid or "", text, mid))
+                            inserted_rows.append(rowid)
+                        if _attach_files_row(conn, (mid, code, ts, uid, typ, name, size, md5_value, local_path, seq), rowid, ts):
+                            attached += 1
+                        handled += 1
+                        processed += 1
+                if time.time() - started >= max_seconds:
+                    more = True
+                    break
+            cursor = max(r[9] for r in rows[:handled])
+            conn.execute("""insert into media_cursor(source,seq) values('files_in_chat',?)
+                on conflict(source) do update set seq=excluded.seq""", (cursor,))
+            conn.commit()
+            if more or handled < len(rows) or len(rows) < limit:
+                break
+        else:
+            more = True
+    finally:
+        raw.close()
+    return {"scanned": cursor, "attached": attached, "inserted": len(inserted_rows),
+            "rowids": inserted_rows, "snapshot_secs": snap.get("secs", 0.0),
+            "processed": processed, "more": more}
+
+
+def _varint(data, pos):
+    value = shift = 0
+    while pos < len(data) and shift < 70:
+        b = data[pos]
+        pos += 1
+        value |= (b & 127) << shift
+        if b < 128:
+            return value, pos
+        shift += 7
+    raise ValueError("bad varint")
+
+
+def _fields(data):
+    out = []
+    pos = 0
+    while pos < len(data):
+        tag, pos = _varint(data, pos)
+        num, wire = tag >> 3, tag & 7
+        if wire == 0:
+            value, pos = _varint(data, pos)
+        elif wire == 1:
+            value = data[pos:pos + 8]
+            pos += 8
+        elif wire == 2:
+            size, pos = _varint(data, pos)
+            value = data[pos:pos + size]
+            pos += size
+        elif wire == 5:
+            value = data[pos:pos + 4]
+            pos += 4
+        else:
+            raise ValueError("bad wire type")
+        if wire == 2 and len(value) != size:
+            raise ValueError("truncated")
+        out.append((num, wire, value))
+    return out
+
+
+def _text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return ""
+
+
+def _num(value):
+    return value if isinstance(value, int) else 0
+
+
+def _collect_segments(raw, depth=0):
+    try:
+        fields = _fields(raw)
+    except (ValueError, IndexError):
+        return []
+    values = {}
+    for n, w, v in fields:
+        values.setdefault(n, v)
+    typ = _num(values.get(45002))
+    media_fields = any(n in values for n in (45402, 45405, 45406, 45812))
+    if typ == 1 or typ == 16 or (typ in KINDS and media_fields):
+        return [values]
+    if depth >= 8:
+        return []
+    out = []
+    for n, w, v in fields:
+        if w == 2 and n not in (45101, 45402, 45812) and isinstance(v, bytes) and v:
+            out.extend(_collect_segments(v, depth + 1))
+    return out
+
+
+def parse_elements(blob):
+    if not blob:
+        return []
+    out = []
+    for values in _collect_segments(blob):
+        typ = _num(values.get(45002))
+        if typ == 1:
+            voice_text = _text(values.get(45101)).strip()
+            if voice_text.startswith("[语音]"):
+                transcript = voice_text[len("[语音]"):].strip()
+                duration = 0
+                timed = re.match(r"^(\d+)\s*[\"″]\s*(.*)$", transcript)
+                if timed:
+                    duration, transcript = int(timed.group(1)), timed.group(2).strip()
+                out.append({"kind": "voice_text", "name": "voice", "md5": "", "sha1": "",
+                            "bytes": 0, "width": 0, "height": 0, "duration": duration,
+                            "text": transcript})
+            continue
+        kind = KINDS.get(typ)
+        if not kind:
+            continue
+        name = os.path.basename(_text(values.get(45402))) or kind
+        md5 = values.get(45406)
+        md5 = md5.hex() if isinstance(md5, bytes) and len(md5) == 16 else ""
+        md5 = md5 or pic_stem(name)
+        sha1 = values.get(45408)
+        sha1 = sha1.hex() if isinstance(sha1, bytes) and len(sha1) == 20 else ""
+        out.append({
+            "kind": kind, "name": name[:160], "md5": md5, "sha1": sha1,
+            "bytes": _num(values.get(45405)),
+            "width": _num(values.get(45411)),
+            "height": _num(values.get(45412)),
+            "path": _text(values.get(45812)).strip() if kind == "image" else "",
+            "server": _text(values.get(45503)).strip(),
+        })
+    return out
+
+
+def message_text(blob):
+    if not blob:
+        return ""
+    parts = []
+    for values in _collect_segments(blob):
+        typ = _num(values.get(45002))
+        if typ == 1:
+            text = _text(values.get(45101)).strip()
+            if text:
+                parts.append(text)
+        elif typ == 2:
+            parts.append("[图片]")
+        elif typ == 3:
+            parts.append("[语音]")
+        elif typ == 4:
+            parts.append("[视频]")
+        elif typ == 5:
+            name = os.path.basename(_text(values.get(45402)))
+            parts.append("[文件]" + (name or ""))
+        elif typ == 16:
+            parts.append("[卡片消息]")
+    return "".join(parts)
+
+
+def _xml_attrs(text):
+    import html
+    return {k.lower(): html.unescape(v or "") for k, v in
+            re.findall(r'([A-Za-z_][\w.-]*)\s*=\s*["\']([^"\']*)["\']', text or "")}
+
+
+def parse_voice_forward(text, blob):
+    """QQ 常把语音包成类型16合并转发；只从 XML 文件名关联本机 Ptt 缓存。"""
+    attrs = _xml_attrs(text or "")
+    duration = 0
+    try:
+        elements = [v for n, w, v in _fields(blob) if n == 40800 and w == 2]
+    except (ValueError, IndexError):
+        elements = []
+    for raw in elements:
+        try:
+            values = {n: v for n, w, v in _fields(raw)}
+        except (ValueError, IndexError):
+            continue
+        if _num(values.get(45002)) != 16:
+            continue
+        nested = _xml_attrs(_text(values.get(48602)))
+        attrs.update(nested)
+        if not duration:
+            match = re.search(r"\[语音\]\s*(\d+)\s*[\"″]?", _text(values.get(48602)))
+            if match:
+                duration = int(match.group(1))
+    guid = attrs.get("m_filename") or attrs.get("m_file_name") or ""
+    name = guid or "voice"
+    md5 = pic_stem(name)
+    match = re.search(r"\[语音\]\s*(\d+)\s*[\"″]?", text or "")
+    duration = duration or (int(match.group(1)) if match else 0)
+    return {"kind": "voice", "name": name, "md5": md5,
+            "duration": duration,
+            "sha1": "", "bytes": 0, "width": 0, "height": 0}
+
+
+def _sig(path):
+    if not os.path.exists(path):
+        return None
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _copy_wal(src, dst):
+    if not os.path.exists(src):
+        for suffix in ("", "-shm"):
+            if os.path.exists(dst + suffix):
+                os.remove(dst + suffix)
+        return True
+    a, b = dst + ".a", dst + ".b"
+    for _ in range(3):
+        shutil.copyfile(src, a)
+        shutil.copyfile(src, b)
+        same = os.path.getsize(a) == os.path.getsize(b)
+        if same:
+            same = _sha256_file(a) == _sha256_file(b)
+        if same:
+            if os.path.exists(dst + "-shm"):
+                os.remove(dst + "-shm")
+            os.replace(b, dst)
+            if os.path.exists(a):
+                os.remove(a)
+            return True
+    if os.path.exists(a):
+        os.remove(a)
+    if os.path.exists(b):
+        os.remove(b)
+    return False
+
+
+def _validate_raw(path, probe_ids):
+    from snapshot import open_enc
+
+    conn = open_enc(path, readonly=True)
+    conn.execute("pragma query_only=on")
+    try:
+        table = conn.execute("select count(*) from sqlite_master where type='table' and name='group_msg_table'").fetchone()[0]
+        if not table:
+            return False
+        if not probe_ids:
+            return True
+        for mid in probe_ids[:3]:
+            try:
+                if conn.execute('select 1 from group_msg_table where "40001"=?', (mid,)).fetchone():
+                    return True
+            except RAW_DB_ERRORS:
+                continue
+        return False
+    except RAW_DB_ERRORS:
+        return False
+    finally:
+        conn.close()
+
+
+def _wal_checksum(data, s0, s1, big_endian):
+    fmt = ">II" if big_endian else "<II"
+    for offset in range(0, len(data), 8):
+        x0, x1 = struct.unpack_from(fmt, data, offset)
+        s0 = (s0 + x0 + s1) & 0xffffffff
+        s1 = (s1 + x1 + s0) & 0xffffffff
+    return s0, s1
+
+
+def _checkpoint_raw_snapshot():
+    wal = RAW_DB + "-wal"
+    if not os.path.exists(RAW_DB):
+        return False
+    if not os.path.exists(wal) or os.path.getsize(wal) < 32:
+        return True
+    try:
+        with open(wal, "rb") as handle:
+            header = handle.read(32)
+            magic, _version, page_size, _checkpoint, salt1, salt2, c1, c2 = struct.unpack(">8I", header)
+            if magic not in (0x377f0682, 0x377f0683) or page_size <= 0:
+                return False
+            big_endian = magic == 0x377f0683
+            if _wal_checksum(header[:24], 0, 0, big_endian) != (c1, c2):
+                return False
+            s0, s1 = c1, c2
+            frames = []
+            last_commit = -1
+            final_pages = 0
+            while True:
+                frame_header = handle.read(24)
+                if len(frame_header) < 24:
+                    break
+                page = handle.read(page_size)
+                if len(page) < page_size:
+                    break
+                page_no, db_size, frame_salt1, frame_salt2, f1, f2 = struct.unpack(">6I", frame_header)
+                if (frame_salt1, frame_salt2) != (salt1, salt2) or page_no <= 0:
+                    break
+                s0, s1 = _wal_checksum(frame_header[:8] + page, s0, s1, big_endian)
+                if (s0, s1) != (f1, f2):
+                    break
+                frames.append((page_no, page))
+                if db_size:
+                    last_commit = len(frames) - 1
+                    final_pages = db_size
+        if last_commit < 0:
+            for suffix in ("-wal", "-shm"):
+                if os.path.exists(RAW_DB + suffix):
+                    os.remove(RAW_DB + suffix)
+            return True
+        with open(RAW_DB, "r+b", buffering=0) as target:
+            for page_no, page in frames[:last_commit + 1]:
+                target.seek((page_no - 1) * page_size)
+                target.write(page)
+            target.truncate(final_pages * page_size)
+            target.flush()
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(RAW_DB + suffix):
+                os.remove(RAW_DB + suffix)
+        return True
+    except (OSError, struct.error):
+        return False
+
+
+def _copy_main_consistent(src, dst):
+    from snapshot import QQ_MAGIC, _grab
+
+    _grab(src, dst, strip=True)
+    with open(src, "rb") as handle:
+        magic = handle.read(16)
+        if magic == QQ_MAGIC:
+            handle.seek(16)
+            prefix = int.from_bytes(handle.read(2), "big")
+        else:
+            prefix = 0
+    size = os.path.getsize(src) - prefix
+    for _ in range(10):
+        before = _sig(src)
+        with open(src, "rb", buffering=0) as source, open(dst, "r+b", buffering=0) as target:
+            source_map = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+            target_map = mmap.mmap(target.fileno(), size, access=mmap.ACCESS_WRITE)
+            try:
+                def scan(start, end):
+                    changed = []
+                    for offset in range(start, end, 1 << 20):
+                        chunk_end = min(end, offset + (1 << 20))
+                        if source_map[prefix + offset:prefix + chunk_end] == target_map[offset:chunk_end]:
+                            continue
+                        for page in range(offset, chunk_end, 4096):
+                            page_end = min(page + 4096, chunk_end)
+                            if source_map[prefix + page:prefix + page_end] != target_map[page:page_end]:
+                                changed.append(page)
+                    return changed
+
+                part = (size + 3) // 4
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [pool.submit(scan, index * part, min(size, (index + 1) * part))
+                               for index in range(4)]
+                    changed = [page for future in futures for page in future.result()]
+            finally:
+                target_map.close()
+                source_map.close()
+        after = _sig(src)
+        if not changed and before == after:
+            return after
+        if changed:
+            with open(src, "rb", buffering=0) as source, open(dst, "r+b", buffering=0) as target:
+                for offset in changed:
+                    source.seek(prefix + offset)
+                    target.seek(offset)
+                    target.write(source.read(min(4096, size - offset)))
+                target.flush()
+                os.fsync(target.fileno())
+    raise RuntimeError("主库复制后仍无法收敛到一致快照")
+
+
+def sync_raw_snapshot(force=False, probe_ids=None):
+    from snapshot import _wal_header, db_dir
+
+    src = os.path.join(db_dir(), "nt_msg.db")
+    wal = src + "-wal"
+    try:
+        with open(RAW_STATE, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        state = {}
+    main_sig = _sig(src)
+    wal_sig = _sig(wal)
+    wal_header = _wal_header(wal)
+    old_source_main = state.get("source_main") or state.get("main")
+    old_wal_size = state.get("wal_size") or 0
+    state_wal_header = state.get("wal_header")
+    old_wal_header = state_wal_header
+    local_wal = RAW_DB + "-wal"
+    wal_checkpointed = bool(state.get("wal_checkpointed"))
+    if old_wal_header and not _wal_header(local_wal):
+        old_wal_header = None
+        old_wal_size = 0
+        wal_checkpointed = True
+    generation_changed = bool(state_wal_header and wal_header != state_wal_header)
+    generation_changed = generation_changed or bool(
+        old_wal_size and (not wal_sig or wal_sig[0] < old_wal_size))
+    size_changed = bool(old_source_main and main_sig
+                        and main_sig[0] != old_source_main[0])
+    needs_full = force or not os.path.exists(RAW_DB) or not old_source_main \
+        or not main_sig or size_changed
+    if not old_wal_header and wal_header is not None and old_source_main \
+            and main_sig != old_source_main and not wal_checkpointed:
+        needs_full = True
+    can_checkpoint = generation_changed and old_wal_header \
+        and os.path.isfile(local_wal) and _wal_header(local_wal) == old_wal_header
+    if generation_changed and not needs_full and not wal_checkpointed:
+        if not can_checkpoint or not _checkpoint_raw_snapshot():
+            needs_full = True
+    if not needs_full and not generation_changed and (wal_sig != state.get("wal") or wal_checkpointed):
+        if not _copy_wal(wal, local_wal):
+            print("  nt_msg WAL 正在切换，本轮沿用上一份素材快照", flush=True)
+            return False
+    elif not needs_full and not generation_changed and not wal_checkpointed:
+        if main_sig == old_source_main:
+            return True
+    if needs_full:
+        tmp = RAW_DB + ".tmp"
+        try:
+            source_main_sig = _copy_main_consistent(src, tmp)
+            before_wal_sig = _sig(wal)
+            before_wal_header = _wal_header(wal)
+            if not _copy_wal(wal, tmp + "-wal"):
+                raise RuntimeError("WAL 在拷贝期间持续变化")
+            after_wal_sig = _sig(wal)
+            if before_wal_sig and after_wal_sig and after_wal_sig[0] < before_wal_sig[0]:
+                raise RuntimeError("WAL 在拷贝期间缩短")
+            if _wal_header(wal) != before_wal_header:
+                raise RuntimeError("WAL 在拷贝期间重置")
+            if not _validate_raw(tmp, probe_ids):
+                raise RuntimeError("新快照校验失败")
+        except Exception as exc:
+            for suffix in ("", "-wal", "-shm", "-wal.a", "-wal.b"):
+                if os.path.exists(tmp + suffix):
+                    os.remove(tmp + suffix)
+            print(f"  新 nt_msg 快照校验未通过（{type(exc).__name__}: {exc}），继续使用上一份快照", flush=True)
+            return False
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(RAW_DB + suffix):
+                os.remove(RAW_DB + suffix)
+        os.replace(tmp, RAW_DB)
+        if os.path.exists(tmp + "-wal"):
+            os.replace(tmp + "-wal", RAW_DB + "-wal")
+        source_wal_sig = before_wal_sig
+        source_wal_header = before_wal_header
+        print("  已刷新 nt_msg 主库快照（整库较大，平时只同步很小的 WAL）", flush=True)
+    else:
+        if generation_changed and not _copy_wal(wal, local_wal):
+            print("  nt_msg WAL 正在切换，本轮沿用上一份素材快照", flush=True)
+            return False
+        source_main_sig = main_sig
+        source_wal_sig = wal_sig
+        source_wal_header = wal_header
+        if generation_changed:
+            print("  nt_msg 已用本地 WAL 完成 checkpoint，接入新一代 WAL", flush=True)
+    tmp_state = RAW_STATE + ".tmp"
+    with open(tmp_state, "w", encoding="utf-8") as f:
+        json.dump({"main": source_main_sig, "source_main": source_main_sig,
+                   "main_seen": main_sig,
+                   "main_updated": int(time.time()) if needs_full else state.get("main_updated", 0),
+                   "wal": source_wal_sig, "wal_header": source_wal_header,
+                   "wal_size": source_wal_sig[0] if source_wal_sig else 0,
+                   "wal_checkpointed": False, "base_size": os.path.getsize(RAW_DB),
+                   "updated": int(time.time())}, f)
+    os.replace(tmp_state, RAW_STATE)
+    return True
+
+
+def _raw_rows(raw, ids):
+    marks = ",".join(["?"] * len(ids))
+    try:
+        return raw.execute(f'select "40001","40800" from group_msg_table where "40001" in ({marks})', ids).fetchall()
+    except RAW_DB_ERRORS:
+        rows = []
+        for mid in ids:
+            try:
+                row = raw.execute('select "40001","40800" from group_msg_table where "40001"=?', (mid,)).fetchone()
+                if row:
+                    rows.append(row)
+            except RAW_DB_ERRORS:
+                continue
+        return rows
+
+
+def _sync_mappings(conn, mappings, raw):
+    mappings = [r for r in mappings if r[1] and MARKERS.search(r[3] or "")]
+    if not mappings:
+        return {"matched": 0, "media": 0, "resolved": 0}
+    matched = media_count = resolved = 0
+    for start in range(0, len(mappings), 200):
+        chunk = mappings[start:start + 200]
+        ids = [r[1] for r in chunk]
+        found = {r[0]: r[1] for r in _raw_rows(raw, ids)}
+        for rowid, srcid, ts, text in chunk:
+            blob = found.get(srcid)
+            if blob is None:
+                continue
+            matched += 1
+            conn.execute("update msg set srcid=? where rowid=?", (srcid, rowid))
+            items = parse_elements(blob)
+            for kind, marker in (("image", "[图片]"), ("video", "[视频]")):
+                parsed = sum(1 for item in items if item["kind"] == kind)
+                missing = max(0, (text or "").count(marker) - parsed)
+                for _ in range(min(missing, 50)):
+                    items.append({"kind": kind, "name": "未缓存" + ("图片" if kind == "image" else "视频"),
+                                  "md5": "", "sha1": "", "bytes": 0, "width": 0, "height": 0})
+            media_items = [item for item in items if item["kind"] in ("image", "video")]
+            existing_media = set(conn.execute("""select kind,name,md5 from msg_media
+                where rowid=? and kind in ('image','video')""", (rowid,)).fetchall())
+            media_complete = bool(media_items) and len(existing_media) == len(media_items) and all(
+                (item["kind"], item["name"], item["md5"]) in existing_media for item in media_items)
+            if not media_complete:
+                conn.execute("delete from msg_media where rowid=? and kind in ('image','video')", (rowid,))
+                for idx, item in enumerate(media_items):
+                    h = resolve_image(conn, item["md5"], item["name"], ts, item.get("path", "")) if item["kind"] == "image" else None
+                    if h:
+                        resolved += 1
+                    conn.execute("""insert or replace into msg_media
+                        (rowid,idx,kind,name,md5,sha1,bytes,width,height,hash) values(?,?,?,?,?,?,?,?,?,?)""",
+                        (rowid, idx, item["kind"], item["name"], item["md5"], item["sha1"],
+                         item["bytes"], item["width"], item["height"], h))
+            media_count += len(media_items)
+            voice_items = []
+            for item in items:
+                if item["kind"] == "voice" and not item["md5"]:
+                    enriched = parse_voice_forward(text, blob)
+                    if enriched.get("md5"):
+                        item.update(enriched)
+                if item["kind"] in ("voice", "voice_text"):
+                    voice_items.append(item)
+            if not voice_items and "[语音]" in (text or ""):
+                voice_items.append(parse_voice_forward(text, blob))
+            for item in voice_items:
+                transcript = (item.get("text") or "").strip() if item["kind"] == "voice_text" else ""
+                path = "" if item["kind"] == "voice_text" else find_qq_voice(item["md5"], ts)
+                status = "done" if transcript else ("pending" if path else "missing")
+                conn.execute("""insert into msg_voice(rowid,md5,path,duration,status,text,updated)
+                    values(?,?,?,?,?,?,?)
+                    on conflict(rowid) do update set md5=excluded.md5,path=excluded.path,
+                    duration=excluded.duration,
+                    status=case when excluded.text<>'' then 'done'
+                                when excluded.path='' then 'missing'
+                                when msg_voice.path=excluded.path and msg_voice.status in ('done','error')
+                                then msg_voice.status else 'pending' end,
+                    text=case when excluded.text<>'' then excluded.text else msg_voice.text end,
+                    updated=excluded.updated""", (rowid, item["md5"], path, item.get("duration", 0),
+                                            status, transcript, int(time.time())))
+        conn.commit()
+    return {"matched": matched, "media": media_count, "resolved": resolved}
+
+
+def sync_voice_rows(conn, limit=1000):
+    from snapshot import open_enc
+
+    ensure_schema(conn)
+    rows = conn.execute("""select rowid,srcid,ts,text from msg
+        where instr(text,'[语音]')>0 and srcid is not null order by rowid desc limit ?""", (limit,)).fetchall()
+    if not rows:
+        return {"matched": 0, "voice": 0, "available": 0}
+    if not os.path.exists(RAW_DB):
+        sync_raw_snapshot()
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    try:
+        stats = _sync_mappings(conn, rows, raw)
+    finally:
+        raw.close()
+    counts = conn.execute("""select count(*) total,
+        sum(case when path<>'' then 1 else 0 end) available from msg_voice""").fetchone()
+    return {"matched": stats["matched"], "voice": counts[0], "available": counts[1]}
+
+
+def sync_missing_media(conn, limit=1000):
+    """给功能上线前遗漏的图片/视频消息补建素材关联，再交给本地缓存匹配。"""
+    from snapshot import open_enc
+
+    ensure_schema(conn)
+    rows = conn.execute("""select m.rowid,m.srcid,m.ts,m.text from msg m
+        where m.srcid is not null
+          and (instr(m.text,'[图片]')>0 or instr(m.text,'[视频]')>0)
+          and (not exists(select 1 from msg_media x where x.rowid=m.rowid)
+            or exists(select 1 from msg_media x where x.rowid=m.rowid
+              and x.kind in ('image','video') and x.md5=''))
+        order by m.ts desc limit ?""", (limit,)).fetchall()
+    if not rows:
+        return {"scanned": 0, "matched": 0, "media": 0, "resolved": 0}
+    if not os.path.exists(RAW_DB):
+        sync_raw_snapshot()
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    try:
+        stats = _sync_mappings(conn, rows, raw)
+    finally:
+        raw.close()
+    return {"scanned": len(rows), **stats}
+
+
+def _raw_group_rows(raw, group, per_group):
+    columns = '"40001","40027","40050","40010","40012","40020","40800"'
+    try:
+        return raw.execute(f"""select {columns} from group_msg_table
+            where "40027"=? order by "40003" desc limit ?""", (group, per_group)).fetchall()
+    except RAW_DB_ERRORS:
+        pass
+    try:
+        ids = [r[0] for r in raw.execute("""select "40001" from group_msg_table
+            where "40027"=? order by "40003" desc limit ?""", (group, per_group)).fetchall()]
+    except RAW_DB_ERRORS:
+        return None
+    rows = []
+    for mid in ids:
+        try:
+            row = raw.execute(f"select {columns} from group_msg_table where \"40001\"=?", (mid,)).fetchone()
+            if row:
+                rows.append(row)
+        except RAW_DB_ERRORS:
+            continue
+    return rows
+
+
+def _known_media_mappings(conn, groups, cutoff, limit=500, retry_seconds=21600):
+    if not groups:
+        return []
+    marks = ",".join("?" for _ in groups)
+    retry_cutoff = time.time() - retry_seconds
+    return conn.execute(f"""select m.rowid,m.srcid,m.ts,m.text from msg m
+        where m.code in ({marks}) and m.ts>=? and m.srcid is not null
+          and not exists(select 1 from media_retry r where r.rowid=m.rowid and r.updated>?)
+          and (instr(m.text,'[图片]')>0 or instr(m.text,'[视频]')>0 or instr(m.text,'[语音]')>0)
+          and (((instr(m.text,'[图片]')>0 or instr(m.text,'[视频]')>0)
+                and (not exists(select 1 from msg_media x where x.rowid=m.rowid)
+                  or exists(select 1 from msg_media x where x.rowid=m.rowid
+                            and x.kind in ('image','video') and x.md5='')))
+            or (instr(m.text,'[语音]')>0
+                and not exists(select 1 from msg_voice v where v.rowid=m.rowid)))
+        order by m.ts desc limit ?""", [*groups, cutoff, retry_cutoff, limit]).fetchall()
+
+
+def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True):
+    """优先按已知消息 ID 补媒体；历史群扫描只用于显式补挖。"""
+    from snapshot import open_enc
+
+    ensure_schema(conn)
+    groups = [int(g) for g in groups if str(g).isdigit()]
+    if not groups:
+        return {"scanned": 0, "inserted": 0, "matched": 0, "media": 0, "resolved": 0,
+                "rowids": [], "snapshot_secs": 0.0}
+    sync_started = time.time()
+    raw_ready = sync_raw_snapshot()
+    snapshot_secs = round(time.time() - sync_started, 2)
+    if not raw_ready and not os.path.exists(RAW_DB):
+        raise RuntimeError("没有可用的 nt_msg 快照")
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    cutoff = time.time() - days * 86400
+    scanned = inserted = 0
+    mappings = list(_known_media_mappings(conn, groups, cutoff))
+    known_count = len(mappings)
+    known_srcids = {r[1] for r in mappings}
+    skipped_groups = []
+    try:
+        if scan_history:
+            for group in groups:
+                try:
+                    rows = _raw_group_rows(raw, group, per_group)
+                    if rows is None:
+                        raise sqlcipher3.dbapi2.DatabaseError("群索引页损坏")
+                except RAW_DB_ERRORS as exc:
+                    skipped_groups.append(group)
+                    print(f"  原始群 {group} 媒体页损坏，本轮跳过：{exc}", flush=True)
+                    continue
+                for mid, code, ts, kind, sub, uid, blob in rows:
+                    if ts < cutoff or mid in known_srcids:
+                        continue
+                    scanned += 1
+                    text = message_text(blob)
+                    items = parse_elements(blob)
+                    existing = conn.execute("select rowid from msg where srcid=?", (mid,)).fetchone()
+                    if existing:
+                        image_video = any(item["kind"] in ("image", "video") for item in items)
+                        voice = any(item["kind"] in ("voice", "voice_text") for item in items)
+                        if not image_video and not voice:
+                            continue
+                        rowid = existing[0]
+                        needs_media = image_video and (
+                            not conn.execute("""select 1 from msg_media where rowid=?
+                                and kind in ('image','video') limit 1""", (rowid,)).fetchone()
+                            or conn.execute("""select 1 from msg_media where rowid=?
+                                and kind in ('image','video') and md5='' limit 1""", (rowid,)).fetchone())
+                        needs_voice = voice and not conn.execute(
+                            "select 1 from msg_voice where rowid=?", (rowid,)).fetchone()
+                        if not needs_media and not needs_voice:
+                            continue
+                        map_text = text
+                        if not MARKERS.search(map_text):
+                            if image_video:
+                                map_text += "[图片]"
+                            if voice:
+                                map_text += "[语音]"
+                        mappings.append((rowid, mid, ts, map_text))
+                        known_srcids.add(mid)
+                        continue
+                    if not text and not items:
+                        continue
+                    rowid = mid
+                    if conn.execute("select 1 from msg where rowid=?", (rowid,)).fetchone():
+                        rowid = -mid
+                    conn.execute("""insert or replace into msg
+                        (rowid,code,ts,uid,sender,kind,sub,text,extra,srcid)
+                        values(?,?,?,?,'',?,?,?,'',?)""",
+                        (rowid, code, ts, uid or "", kind or 0, sub or 0, text, mid))
+                    mappings.append((rowid, mid, ts, text))
+                    known_srcids.add(mid)
+                    inserted += 1
+        conn.commit()
+        try:
+            stats = _sync_mappings(conn, mappings, raw) if mappings else {
+                "matched": 0, "media": 0, "resolved": 0}
+        except RAW_DB_ERRORS as exc:
+            print(f"  原始媒体素材关联跳过：{exc}", flush=True)
+            stats = {"matched": 0, "media": 0, "resolved": 0}
+        else:
+            now = int(time.time())
+            conn.executemany("insert or replace into media_retry(rowid,updated) values(?,?)",
+                             [(rowid, now) for rowid, _mid, _ts, _text in mappings])
+            conn.commit()
+    finally:
+        raw.close()
+    return {"scanned": scanned + known_count, "inserted": inserted, **stats,
+            "skipped_groups": skipped_groups, "rowids": [r[0] for r in mappings],
+            "snapshot_secs": snapshot_secs}
+
+
+def sync_from_raw(conn, mappings):
+    from snapshot import open_enc
+
+    ensure_schema(conn)
+    mappings = [r for r in mappings if r[1] and MARKERS.search(r[3] or "")]
+    if not mappings:
+        return {"matched": 0, "media": 0, "resolved": 0}
+    probes = [r[1] for r in mappings[:3]]
+    if not sync_raw_snapshot(probe_ids=probes) and not os.path.exists(RAW_DB):
+        raise RuntimeError("没有可用的 nt_msg 快照")
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    try:
+        return _sync_mappings(conn, mappings, raw)
+    finally:
+        raw.close()
+
+
+def resolve_pending(conn, limit=1000, days=None):
+    ensure_schema(conn)
+    if days is None:
+        index_pic_names(conn)
+        rows = conn.execute("""select md5,name,rowid from msg_media
+            where kind='image' and hash is null and md5<>''""").fetchall()
+    else:
+        rows = conn.execute("""select mm.md5,mm.name,mm.rowid from msg_media mm
+            join msg m on m.rowid=mm.rowid
+            where mm.kind='image' and mm.hash is null and mm.md5<>'' and m.ts>=?
+            order by m.ts desc limit ?""", (time.time() - days * 86400, limit)).fetchall()
+    pending = {}
+    for md5, name, rowid in rows:
+        if md5 in pending:
+            continue
+        row = conn.execute("select ts from msg where rowid=?", (rowid,)).fetchone()
+        pending[md5] = (name, row[0] if row else int(time.time()))
+    resolved = 0
+    for md5, (name, ts) in pending.items():
+        h = resolve_image(conn, md5, name, ts)
+        if h:
+            conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null", (h, md5))
+            resolved += 1
+    conn.commit()
+    return {"pending": len(pending), "resolved": resolved}
+
+
+def attach_to_rows(conn, rows):
+    if not rows:
+        return
+    ids = [int(r["rowid"]) for r in rows]
+    marks = ",".join(["?"] * len(ids))
+    found = {}
+    for r in conn.execute(f"""select rowid,idx,kind,name,bytes,width,height,hash
+            from msg_media where rowid in ({marks}) order by rowid,idx""", ids):
+        found.setdefault(str(r[0]), []).append({
+            "kind": r[2], "name": r[3], "bytes": r[4], "width": r[5],
+            "height": r[6], "hash": r[7],
+        })
+    for row in rows:
+        row["media"] = found.get(str(row["rowid"]), [])
+
+
+def backfill():
+    from snapshot import open_enc
+
+    conn = sqlite3.connect(DB)
+    ensure_schema(conn)
+    print("  建立本地原图文件名索引…", flush=True)
+    print(f"  已索引 {index_pic_names(conn)} 个原图文件", flush=True)
+    candidates = conn.execute("""select rowid,ts,text from msg
+        where instr(text,'[图片]')>0 or instr(text,'[视频]')>0
+           or instr(text,'[文件]')>0 or instr(text,'[语音]')>0
+           or instr(text,'[表情]')>0 order by rowid""").fetchall()
+    fts = open_enc(FTS_DB)
+    fts.execute("pragma query_only=on")
+    all_rows = []
+    for rowid, ts, text in candidates:
+        try:
+            row = fts.execute('select "40001" from group_msg_fts where rowid=?', (rowid,)).fetchone()
+        except (sqlite3.DatabaseError, sqlcipher3.dbapi2.DatabaseError):
+            row = None
+        if row and row[0]:
+            all_rows.append((rowid, row[0], ts, text))
+    fts.close()
+    print(f"  找到 {len(all_rows)} 条非文本消息，准备原始元素快照…", flush=True)
+    probes = [r[1] for r in all_rows[-3:]]
+    if not sync_raw_snapshot(probe_ids=probes) and not os.path.exists(RAW_DB):
+        raise RuntimeError("没有可用的 nt_msg 快照")
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    total = matched = media_count = resolved = 0
+    for start in range(0, len(all_rows), 500):
+        chunk = all_rows[start:start + 500]
+        stats = _sync_mappings(conn, chunk, raw)
+        total += len(chunk)
+        matched += stats["matched"]
+        media_count += stats["media"]
+        resolved += stats["resolved"]
+        if total % 2000 == 0:
+            print(f"  已扫描 {total} 条非文本消息…", flush=True)
+    raw.close()
+    conn.close()
+    print(f"完成：扫描 {total}，匹配原始消息 {matched}，图片/视频元素 {media_count}，本地可用图片 {resolved}")
+    return 0
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "backfill"
+    if mode == "index":
+        conn = sqlite3.connect(DB)
+        print(f"已索引 {index_pic_names(conn)} 个原图文件")
+        conn.close()
+    elif mode == "resolve":
+        conn = sqlite3.connect(DB)
+        print(resolve_pending(conn))
+        conn.close()
+    else:
+        sys.exit(backfill())

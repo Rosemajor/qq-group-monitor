@@ -1,0 +1,12 @@
+{
+  "id": "com.qqmonitor.hotwords",
+  "name": "关键词热榜",
+  "version": "1.0.0",
+  "description": "输入关键词，看它在监控群里的精品命中。示例插件，兼作开发模板。",
+  "permissions": ["hits"],
+  "contributes": {
+    "views": [
+      { "id": "hotwords", "label": "关键词热榜" }
+    ]
+  }
+}
