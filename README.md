@@ -1,4 +1,4 @@
-# QQ 群精品消息监控（qq-msg-monitor）
+# QQ 群精品消息监控（qq-group-monitor）
 
 只读本机 QQ NT 的本地数据库，把群消息捞出来做「关键词粗筛 + 本地大模型复核」，
 再用一个仿 CipherTalk 风格的本地网页面板展示精品消息、群消息流、图片、语音转写与报表。
@@ -64,7 +64,7 @@ work/qqchat.sqlite  本地明文工作库（文本 + 纯媒体消息 + 附件关
 环境：**Windows 10/11 + Python 3.12**（依赖 `ctypes`/`winreg` 与 QQ NT 的 Windows 目录结构，其他系统未验证）。
 
 ```bat
-cd qq-msg-monitor
+cd qq-group-monitor
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
