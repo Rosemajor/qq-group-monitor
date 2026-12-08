@@ -151,6 +151,10 @@ def poll(verbose=True, groups=None):
     try:
         raw_stats = msg_media.sync_raw_messages(plain, groups or [], days=14, scan_history=False)
         pending_stats = msg_media.resolve_pending(plain, limit=200, days=2)
+        backlog_stats = msg_media.resolve_backlog(plain)
+        msg_media.relink_media(plain)
+        pending_stats = {"pending": pending_stats["pending"] + backlog_stats["pending"],
+                         "resolved": pending_stats["resolved"] + backlog_stats["resolved"]}
     except Exception as exc:
         print(f"  原始消息补图跳过：{type(exc).__name__} {exc}", flush=True)
         raw_stats = {"scanned": 0, "inserted": 0, "rowids": [], "snapshot_secs": 0.0,

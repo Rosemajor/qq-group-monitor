@@ -22,6 +22,8 @@ WORK = "work"
 QQ_MAGIC = b"SQLite header 3\x00"
 OUT = os.path.join(WORK, "qqchat.sqlite")
 SNAP = os.path.join(WORK, "snap")
+PROGRESS = os.path.join(WORK, "snap_progress.json")
+GRAB_CHUNK = 8 << 20
 
 
 def db_dir():
@@ -37,16 +39,56 @@ def key_info():
         return json.load(handle)
 
 
-def _grab(src, dst, strip=False):
+def write_progress(stage, pct):
+    """整库拷贝这类长活给面板报个进度，读侧按新鲜度决定显不显示。"""
+    os.makedirs(WORK, exist_ok=True)
+    tmp = PROGRESS + ".tmp"
+    payload = {"stage": stage, "pct": round(pct, 1), "updated": int(time.time())}
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.replace(tmp, PROGRESS)
+    except OSError:
+        pass
+
+
+def read_progress(max_age=45):
+    try:
+        with open(PROGRESS, encoding="utf-8") as handle:
+            info = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if int(time.time()) - int(info.get("updated") or 0) > max_age:
+        return None
+    return info
+
+
+def _grab(src, dst, strip=False, paced=""):
+    """拷库文件；paced 给 GB 级主库分片让出 IO 队列并回报进度，避免面板被饿死。"""
     with open(src, "rb") as handle:
         magic = handle.read(16)
     if strip and magic == QQ_MAGIC:
         with open(src, "rb") as handle:
             handle.seek(16)
             prefix = int.from_bytes(handle.read(2), "big")
-        with open(src, "rb") as f, open(dst, "wb") as o:
-            f.seek(prefix)
-            shutil.copyfileobj(f, o, 16 << 20)
+        total = max(1, os.path.getsize(src) - prefix)
+        done = 0
+        ticks = 0
+        with open(src, "rb") as source, open(dst, "wb") as target:
+            source.seek(prefix)
+            while True:
+                block = source.read(GRAB_CHUNK)
+                if not block:
+                    break
+                target.write(block)
+                done += len(block)
+                if paced:
+                    ticks += 1
+                    if ticks % 4 == 0 or done >= total:
+                        write_progress(paced, done * 100.0 / total)
+                    time.sleep(0.02)
+        if paced:
+            write_progress(paced, 100)
     else:
         shutil.copyfile(src, dst)
 
@@ -65,7 +107,8 @@ def hot_copy(name, retries=4):
         t0 = time.time()
         if os.path.exists(wal_src):
             _grab(wal_src, os.path.join(SNAP, "wal_a"), strip=False)
-        _grab(main_src, main_dst, strip=True)
+        big = os.path.getsize(main_src) > (200 << 20)
+        _grab(main_src, main_dst, strip=True, paced=(f"重建 {name} 快照" if big else ""))
         if os.path.exists(wal_src):
             _grab(wal_src, os.path.join(SNAP, "wal_b"), strip=False)
             a = os.path.getsize(os.path.join(SNAP, "wal_a"))

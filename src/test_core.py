@@ -1,6 +1,7 @@
 """核心规则、消息状态、报表与语音链路的离线单元测试，不碰真实 QQ 数据库。"""
 
 import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -680,6 +681,108 @@ class MediaMappingTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_resolve_image_matches_sender_filename_via_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pic_root = os.path.join(folder, "Pic")
+            month = os.path.join(pic_root, "2025-04", "Ori")
+            os.makedirs(month)
+            stored = os.path.join(month, "55f3faf3709f3e3de286468abf480d0d.jpg")
+            with open(stored, "wb") as handle:
+                handle.write(b"jpeg-payload" * 30)
+            db = sqlite3.connect(":memory:")
+            try:
+                db.executescript("create table msg(rowid integer primary key, ts integer);"
+                                 "create table media(hash text primary key, ext text, bytes integer,"
+                                 " copies integer, mtime integer, src text);")
+                msg_media.ensure_schema(db)
+                with mock.patch.object(msg_media, "PIC", pic_root), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "cache")):
+                    msg_media.index_pic_tree(db)
+                    found = msg_media.resolve_image(
+                        db, "d57f379678cf33d49481048d5ffca64e", "55F3FAF3709F3E3DE286468ABF480D0D.jpg", 0)
+                    self.assertIsNotNone(found)
+                    self.assertEqual(db.execute("select md5 from media where hash=?", (found,)).fetchone()[0],
+                                     "d57f379678cf33d49481048d5ffca64e")
+            finally:
+                db.close()
+
+    def test_resolve_image_falls_back_to_content_md5(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pic_root = os.path.join(folder, "Pic")
+            month = os.path.join(pic_root, "2026-10", "Ori")
+            os.makedirs(month)
+            body = b"re-encoded-emoji-bytes" * 120
+            digest = hashlib.md5(body).hexdigest()
+            with open(os.path.join(month, "127bc8a200094e539fe9c596c8714140.jpg"), "wb") as handle:
+                handle.write(body)
+            db = sqlite3.connect(":memory:")
+            try:
+                db.executescript("create table msg(rowid integer primary key, ts integer);"
+                                 "create table media(hash text primary key, ext text, bytes integer,"
+                                 " copies integer, mtime integer, src text);")
+                msg_media.ensure_schema(db)
+                with mock.patch.object(msg_media, "PIC", pic_root), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "cache")):
+                    msg_media.index_pic_tree(db)
+                    self.assertIsNotNone(msg_media.resolve_image(db, digest, "OTHERNAME.jpg", 0, size=len(body)))
+                    self.assertIsNone(msg_media.resolve_image(db, "f" * 32, "OTHERNAME.jpg", 0, size=len(body)))
+            finally:
+                db.close()
+
+    def test_relink_media_points_old_rows_back_to_cached_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src_dir = os.path.join(folder, "cache_src")
+            os.makedirs(src_dir)
+            src = os.path.join(src_dir, "aabbccddaabbccddaabbccddaabbccdd.png")
+            with open(src, "wb") as handle:
+                handle.write(b"png-bytes" * 40)
+            digest = hashlib.md5(b"png-bytes" * 40).hexdigest()
+            db = sqlite3.connect(":memory:")
+            try:
+                db.executescript("create table msg(rowid integer primary key, ts integer);"
+                                 "create table media(hash text primary key, ext text, bytes integer,"
+                                 " copies integer, mtime integer, src text, md5 text, path text);")
+                msg_media.ensure_schema(db)
+                db.execute("insert into media(hash,ext,bytes,copies,mtime,src,md5,path) values(?,'.png',0,1,0,?,?,'')",
+                           (digest, src, digest))
+                db.execute("insert into pic_index(md5,path,mtime,bytes,ext,quality) values(?,?,?,?,?,?)",
+                           (digest.lower(), src, 0, 360, ".png", 4))
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "cache")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")):
+                    stats = msg_media.relink_media(db, force=True)
+                self.assertEqual(stats["relinked"], 1)
+                stored = db.execute("select path, bytes from media where hash=?", (digest,)).fetchone()
+                self.assertTrue(stored[0] and os.path.isfile(stored[0]))
+                self.assertEqual(stored[1], 360)
+            finally:
+                db.close()
+
+    def test_resolve_backlog_walks_pending_once_per_cooldown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = sqlite3.connect(":memory:")
+            try:
+                db.executescript("create table msg(rowid integer primary key, ts integer, srcid integer);"
+                                 "create table media(hash text primary key, ext text, bytes integer,"
+                                 " copies integer, mtime integer, src text);")
+                msg_media.ensure_schema(db)
+                now = int(time.time())
+                db.execute("insert into msg values(1,?,10)", (now,))
+                db.execute("""insert into msg_media(rowid,idx,kind,name,md5,sha1,bytes,width,height,hash)
+                    values(1,0,'image','A.jpg','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','',100,0,0,null)""")
+                with mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "index_pic_tree",
+                                          return_value={"named": 0, "visited": 0, "complete": True, "secs": 0}):
+                    self.assertEqual(msg_media.resolve_backlog(db)["pending"], 1)
+                    self.assertEqual(msg_media.resolve_backlog(db)["pending"], 0)
+                    db.execute("delete from media_retry")
+                    self.assertEqual(msg_media.resolve_backlog(db, every=0)["pending"], 1)
+            finally:
+                db.close()
+
     def test_image_markers_create_placeholders_without_raw_media(self):
         def varint(n):
             out = bytearray()
@@ -750,6 +853,27 @@ class EventWatchTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_paced_grab_strips_prefix_and_reports_progress(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = os.path.join(folder, "big.db")
+            dst = os.path.join(folder, "copy.db")
+            payload = bytes(range(256)) * 40000
+            with open(src, "wb") as handle:
+                handle.write(snapshot.QQ_MAGIC)
+                handle.write((1024).to_bytes(2, "big"))
+                handle.write(b"\0" * (1024 - 18))
+                handle.write(payload)
+            progress = os.path.join(folder, "snap_progress.json")
+            with mock.patch.object(snapshot, "PROGRESS", progress):
+                snapshot._grab(src, dst, strip=True, paced="重建 x 快照")
+                with open(dst, "rb") as handle:
+                    self.assertEqual(handle.read(), payload)
+                info = snapshot.read_progress()
+                self.assertEqual(info["stage"], "重建 x 快照")
+                self.assertEqual(info["pct"], 100)
+            with mock.patch.object(snapshot, "PROGRESS", os.path.join(folder, "missing.json")):
+                self.assertIsNone(snapshot.read_progress())
+
     def test_fts_validation_opens_snapshot_readonly(self):
         conn = mock.Mock()
         conn.execute.return_value.fetchone.return_value = (1,)
@@ -836,7 +960,7 @@ class RawSnapshotTests(unittest.TestCase):
             with open(wal, "wb") as handle:
                 handle.write(header(1))
 
-            def grab(_src, dst, strip=False):
+            def grab(_src, dst, strip=False, paced=""):
                 with open(dst, "wb") as handle:
                     handle.write(b"raw-main")
                 return dst
@@ -883,7 +1007,7 @@ class RawSnapshotTests(unittest.TestCase):
             with open(source, "wb") as handle:
                 handle.write(b"correct")
 
-            def stale_copy(_src, dst, strip=False):
+            def stale_copy(_src, dst, strip=False, paced=""):
                 with open(dst, "wb") as handle:
                     handle.write(b"wrong!!")
                 return dst

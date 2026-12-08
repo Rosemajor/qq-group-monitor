@@ -174,10 +174,12 @@ function fmtAgo(seconds) {
 function renderChips() {
   const st = S.status || {};
   CH.innerHTML = '';
+  const snap = st.snapshot && st.snapshot.pct < 100 ? st.snapshot : null;
   const items = [
     ['最后轮询', st.last_poll || '—'],
     ['最新消息', fmtAgo(st.lag)],
-    ['采集耗时', st.cycle_secs == null ? '—' : st.cycle_secs + ' 秒'],
+    snap ? ['磁盘占用', `${snap.stage} ${snap.pct}%`]
+         : ['采集耗时', st.cycle_secs == null ? '—' : st.cycle_secs + ' 秒'],
     ['今日精品', st.hits_today],
     ['待打分', st.pending],
   ];
@@ -287,7 +289,7 @@ function toolbarStream() {
     try {
       const r = await fetch('/api/media/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || '匹配接口返回失败');
-      dialog('本地图片匹配完成', `补灌 ${r.scanned || 0} 条，待匹配 ${r.pending ?? 0} 个，新匹配上 ${r.resolved ?? 0} 个。`);
+      dialog('本地图片匹配完成', `补灌 ${r.scanned || 0} 条，待匹配 ${r.pending ?? 0} 个，新匹配上 ${r.resolved ?? 0} 个，回链补文件 ${r.relinked ?? 0} 个。`);
       paint();
     } catch (e) {
       dialog('匹配失败', e.message);
@@ -358,14 +360,15 @@ function renderMessageMedia(row) {
     const grid = el('div', 'msg-media-grid');
     for (const item of missing.slice(0, 4)) {
       const tile = el('div', 'msg-media-thumb msg-media-placeholder');
-      tile.title = item.name;
+      tile.title = `${item.name}\nQQ 还没把这张图下载到本机，在 QQ 里看过之后会自动补上`;
       tile.append(el('span', null, '图片未缓存'));
       grid.append(tile);
     }
     box.append(grid);
   }
   if (images.length > cached.length) {
-    box.append(el('div', 'msg-media-missing', `${images.length - cached.length} 张图片未缓存到本机，未从 QQ 联网下载`));
+    box.append(el('div', 'msg-media-missing',
+      `${images.length - cached.length} 张图片本机 QQ 尚未下载，本工具不联网补图；在 QQ 里打开过会自动显示`));
   }
   for (const item of items.filter(x => x.kind === 'video')) {
     const card = el('div', 'msg-media-video');

@@ -66,6 +66,9 @@ def ensure_schema(conn):
     pic_cols = {r[1] for r in conn.execute("pragma table_info(pic_index)")}
     if "quality" not in pic_cols:
         conn.execute("alter table pic_index add column quality integer default 0")
+    conn.execute("""create table if not exists pic_content(
+        path text primary key, size integer, mtime integer, md5 text not null default '')""")
+    conn.execute("create index if not exists pic_content_size on pic_content(size,md5)")
     conn.execute("""create table if not exists msg_media(
         rowid integer, idx integer, kind text, name text, md5 text, sha1 text,
         bytes integer, width integer, height integer, hash text,
@@ -115,35 +118,79 @@ def index_pic_file(conn, path, st=None):
     return True
 
 
-def index_pic_names(conn):
-    ensure_schema(conn)
-    total = pending = 0
+def _pic_months(root, limit=None):
+    try:
+        months = sorted((m for m in os.listdir(root) if re.fullmatch(r"\d{4}-\d{2}", m)), reverse=True)
+    except OSError:
+        return []
+    return months if limit is None else months[:limit]
+
+
+def _pic_files(months_back=None):
+    """新月份优先遍历本机图片缓存目录，遍历预算交给调用方控制。"""
     for root in pic_roots():
         if not os.path.isdir(root):
             continue
-        for month in sorted(os.listdir(root)):
+        for month in _pic_months(root, months_back):
             for sub in ("Ori", "OriTemp", "Thumb", "ThumbTemp"):
                 folder = os.path.join(root, month, sub)
                 if not os.path.isdir(folder):
                     continue
-                for ent in os.scandir(folder):
-                    try:
-                        if not ent.is_file():
-                            continue
-                        if index_pic_file(conn, ent.path, ent.stat()):
-                            total += 1
-                            pending += 1
-                    except OSError:
-                        continue
-                    if pending >= 2000:
-                        conn.commit()
-                        pending = 0
+                try:
+                    with os.scandir(folder) as it:
+                        for ent in it:
+                            try:
+                                if ent.is_file():
+                                    yield ent.path, ent.stat()
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+
+def _index_content_sig(conn, path, st):
+    row = conn.execute("select mtime,size from pic_content where path=?", (path,)).fetchone()
+    if row and row[0] == int(st.st_mtime) and row[1] == int(st.st_size):
+        return
+    conn.execute("insert or replace into pic_content(path,size,mtime,md5) values(?,?,?,'')",
+                 (path, int(st.st_size), int(st.st_mtime)))
+
+
+def index_pic_tree(conn, months_back=None, budget=0.0):
+    """登记图片缓存的文件名索引和「路径+字节+时间」指纹；budget 让它能切成小口跑。"""
+    ensure_schema(conn)
+    started = time.time()
+    named = visited = 0
+    complete = True
+    for path, st in _pic_files(months_back):
+        if index_pic_file(conn, path, st):
+            named += 1
+        _index_content_sig(conn, path, st)
+        visited += 1
+        if visited % 2000 == 0:
+            conn.commit()
+            if budget and time.time() - started >= budget:
+                complete = False
+                break
     conn.commit()
-    return total
+    return {"named": named, "visited": visited, "complete": complete,
+            "secs": round(time.time() - started, 1)}
+
+
+def index_pic_names(conn):
+    return index_pic_tree(conn)["named"]
 
 
 def sha256_file(path):
     h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def md5_file(path):
+    h = hashlib.md5()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
@@ -239,7 +286,29 @@ def find_qq_image(md5, name, ts):
     return ""
 
 
-def resolve_image(conn, md5, name, ts, path=""):
+def find_image_by_content(conn, md5, size):
+    """文件名对不上时，用「字节数一致 + 内容 md5 一致」找回：QQ 表情缓存会换成另一套文件名。"""
+    key = (md5 or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", key):
+        return ""
+    row = conn.execute("select path from pic_content where md5=? limit 1", (key,)).fetchone()
+    if row and os.path.isfile(row[0]):
+        return row[0]
+    if not size:
+        return ""
+    for (path,) in conn.execute(
+            "select path from pic_content where size=? and md5='' order by mtime desc limit 6", (int(size),)).fetchall():
+        try:
+            digest = md5_file(path)
+        except OSError:
+            continue
+        conn.execute("update pic_content set md5=? where path=?", (digest, path))
+        if digest == key:
+            return path
+    return ""
+
+
+def resolve_image(conn, md5, name, ts, path="", size=0):
     if path:
         candidate = os.path.realpath(path)
         local = False
@@ -262,10 +331,20 @@ def resolve_image(conn, md5, name, ts, path=""):
     row = conn.execute("select hash from media where md5=? order by mtime desc limit 1", (md5,)).fetchone()
     if row:
         return row[0]
-    row = conn.execute("select path from pic_index where md5=?", (md5,)).fetchone()
-    path = row[0] if row else ""
-    if not path or not os.path.isfile(path):
+    keys = [md5]
+    alt = pic_stem(name)
+    if alt and alt not in keys:
+        keys.append(alt)
+    marks = ",".join("?" for _ in keys)
+    path = ""
+    for (_, candidate) in conn.execute(f"select md5,path from pic_index where md5 in ({marks})", keys).fetchall():
+        if candidate and os.path.isfile(candidate):
+            path = candidate
+            break
+    if not path:
         path = find_qq_image(md5, name, ts)
+    if not path:
+        path = find_image_by_content(conn, md5, size)
     if not path:
         return None
     try:
@@ -324,7 +403,7 @@ def _attach_files_row(conn, row, rowid, ts):
     media_hash = None
     if kind == "image":
         path = _safe_qq_path(local_path)
-        media_hash = resolve_image(conn, md5, name, ts, path)
+        media_hash = resolve_image(conn, md5, name, ts, path, int(size or 0))
     conn.execute("""insert or replace into msg_media
         (rowid,idx,kind,name,md5,sha1,bytes,width,height,hash) values(?,?,?,?,?,?,?,0,0,?)""",
         (rowid, idx, kind, name, md5, "", int(size or 0), media_hash))
@@ -743,9 +822,10 @@ def _checkpoint_raw_snapshot():
 
 
 def _copy_main_consistent(src, dst):
-    from snapshot import QQ_MAGIC, _grab
+    from snapshot import QQ_MAGIC, _grab, write_progress
 
-    _grab(src, dst, strip=True)
+    write_progress("重建 nt_msg 原始库快照", 0)
+    _grab(src, dst, strip=True, paced="重建 nt_msg 原始库快照")
     with open(src, "rb") as handle:
         magic = handle.read(16)
         if magic == QQ_MAGIC:
@@ -907,15 +987,21 @@ def _raw_rows(raw, ids):
         return rows
 
 
-def _sync_mappings(conn, mappings, raw):
+def _sync_mappings(conn, mappings, raw, deadline=None):
     mappings = [r for r in mappings if r[1] and MARKERS.search(r[3] or "")]
     if not mappings:
-        return {"matched": 0, "media": 0, "resolved": 0}
+        return {"matched": 0, "media": 0, "resolved": 0, "processed": [], "deferred": False}
     matched = media_count = resolved = 0
+    processed = []
+    deferred = False
     for start in range(0, len(mappings), 200):
+        if deadline and time.time() >= deadline:
+            deferred = True
+            break
         chunk = mappings[start:start + 200]
         ids = [r[1] for r in chunk]
         found = {r[0]: r[1] for r in _raw_rows(raw, ids)}
+        processed.extend(rowid for rowid, _srcid, _ts, _text in chunk)
         for rowid, srcid, ts, text in chunk:
             blob = found.get(srcid)
             if blob is None:
@@ -937,7 +1023,8 @@ def _sync_mappings(conn, mappings, raw):
             if not media_complete:
                 conn.execute("delete from msg_media where rowid=? and kind in ('image','video')", (rowid,))
                 for idx, item in enumerate(media_items):
-                    h = resolve_image(conn, item["md5"], item["name"], ts, item.get("path", "")) if item["kind"] == "image" else None
+                    h = resolve_image(conn, item["md5"], item["name"], ts, item.get("path", ""),
+                                      item.get("bytes", 0)) if item["kind"] == "image" else None
                     if h:
                         resolved += 1
                     conn.execute("""insert or replace into msg_media
@@ -971,7 +1058,8 @@ def _sync_mappings(conn, mappings, raw):
                     updated=excluded.updated""", (rowid, item["md5"], path, item.get("duration", 0),
                                             status, transcript, int(time.time())))
         conn.commit()
-    return {"matched": matched, "media": media_count, "resolved": resolved}
+    return {"matched": matched, "media": media_count, "resolved": resolved,
+            "processed": processed, "deferred": deferred}
 
 
 def sync_voice_rows(conn, limit=1000):
@@ -993,6 +1081,12 @@ def sync_voice_rows(conn, limit=1000):
     counts = conn.execute("""select count(*) total,
         sum(case when path<>'' then 1 else 0 end) available from msg_voice""").fetchone()
     return {"matched": stats["matched"], "voice": counts[0], "available": counts[1]}
+
+
+def _public_stats(stats):
+    out = dict(stats)
+    out.pop("processed", None)
+    return out
 
 
 def sync_missing_media(conn, limit=1000):
@@ -1017,7 +1111,7 @@ def sync_missing_media(conn, limit=1000):
         stats = _sync_mappings(conn, rows, raw)
     finally:
         raw.close()
-    return {"scanned": len(rows), **stats}
+    return {"scanned": len(rows), **_public_stats(stats)}
 
 
 def _raw_group_rows(raw, group, per_group):
@@ -1061,8 +1155,8 @@ def _known_media_mappings(conn, groups, cutoff, limit=500, retry_seconds=21600):
         order by m.ts desc limit ?""", [*groups, cutoff, retry_cutoff, limit]).fetchall()
 
 
-def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True):
-    """优先按已知消息 ID 补媒体；历史群扫描只用于显式补挖。"""
+def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True, budget=8.0):
+    """优先按已知消息 ID 补媒体；历史群扫描只用于显式补挖。budget 给大库回读封顶。"""
     from snapshot import open_enc
 
     ensure_schema(conn)
@@ -1079,7 +1173,8 @@ def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True):
     raw.execute("pragma query_only=on")
     cutoff = time.time() - days * 86400
     scanned = inserted = 0
-    mappings = list(_known_media_mappings(conn, groups, cutoff))
+    deadline = time.time() + budget
+    mappings = list(_known_media_mappings(conn, groups, cutoff, limit=150))
     known_count = len(mappings)
     known_srcids = {r[1] for r in mappings}
     skipped_groups = []
@@ -1139,18 +1234,20 @@ def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True):
                     inserted += 1
         conn.commit()
         try:
-            stats = _sync_mappings(conn, mappings, raw) if mappings else {
-                "matched": 0, "media": 0, "resolved": 0}
+            stats = _sync_mappings(conn, mappings, raw, deadline) if mappings else {
+                "matched": 0, "media": 0, "resolved": 0, "processed": [], "deferred": False}
         except RAW_DB_ERRORS as exc:
             print(f"  原始媒体素材关联跳过：{exc}", flush=True)
-            stats = {"matched": 0, "media": 0, "resolved": 0}
+            stats = {"matched": 0, "media": 0, "resolved": 0, "processed": [], "deferred": False}
         else:
             now = int(time.time())
             conn.executemany("insert or replace into media_retry(rowid,updated) values(?,?)",
-                             [(rowid, now) for rowid, _mid, _ts, _text in mappings])
+                             [(rowid, now) for rowid in stats.get("processed", [])])
             conn.commit()
     finally:
         raw.close()
+    deferred = stats.pop("deferred", False)
+    stats.pop("processed", None)
     return {"scanned": scanned + known_count, "inserted": inserted, **stats,
             "skipped_groups": skipped_groups, "rowids": [r[0] for r in mappings],
             "snapshot_secs": snapshot_secs}
@@ -1169,7 +1266,7 @@ def sync_from_raw(conn, mappings):
     raw = open_enc(RAW_DB, readonly=True)
     raw.execute("pragma query_only=on")
     try:
-        return _sync_mappings(conn, mappings, raw)
+        return _public_stats(_sync_mappings(conn, mappings, raw))
     finally:
         raw.close()
 
@@ -1177,28 +1274,105 @@ def sync_from_raw(conn, mappings):
 def resolve_pending(conn, limit=1000, days=None):
     ensure_schema(conn)
     if days is None:
-        index_pic_names(conn)
-        rows = conn.execute("""select md5,name,rowid from msg_media
+        index_pic_tree(conn)
+        rows = conn.execute("""select md5,name,bytes,rowid from msg_media
             where kind='image' and hash is null and md5<>''""").fetchall()
     else:
-        rows = conn.execute("""select mm.md5,mm.name,mm.rowid from msg_media mm
+        rows = conn.execute("""select mm.md5,mm.name,mm.bytes,mm.rowid from msg_media mm
             join msg m on m.rowid=mm.rowid
             where mm.kind='image' and mm.hash is null and mm.md5<>'' and m.ts>=?
             order by m.ts desc limit ?""", (time.time() - days * 86400, limit)).fetchall()
     pending = {}
-    for md5, name, rowid in rows:
+    for md5, name, size, rowid in rows:
         if md5 in pending:
             continue
         row = conn.execute("select ts from msg where rowid=?", (rowid,)).fetchone()
-        pending[md5] = (name, row[0] if row else int(time.time()))
+        pending[md5] = (name, size or 0, row[0] if row else int(time.time()))
     resolved = 0
-    for md5, (name, ts) in pending.items():
-        h = resolve_image(conn, md5, name, ts)
+    for md5, (name, size, ts) in pending.items():
+        h = resolve_image(conn, md5, name, ts, size=size)
         if h:
             conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null", (h, md5))
             resolved += 1
     conn.commit()
     return {"pending": len(pending), "resolved": resolved}
+
+
+def relink_media(conn, limit=400, budget=3.0, every=1200, force=False):
+    """老记录只有元数据、字节没进缓存的，按 md5 重新指回本机文件并补硬链。"""
+    ensure_schema(conn)
+    now = int(time.time())
+    if not force:
+        row = conn.execute("select seq from media_cursor where source='media_relink'").fetchone()
+        if row and now - row[0] < every:
+            return {"scanned": 0, "relinked": 0}
+    rows = conn.execute("""select hash, md5 from media
+        where (path is null or path='') and md5 is not null and md5<>'' limit ?""", (limit,)).fetchall()
+    if not rows:
+        return {"scanned": 0, "relinked": 0}
+    started = time.time()
+    fixed = 0
+    for h, md5 in rows:
+        if fixed and time.time() - started >= budget:
+            break
+        row = conn.execute("select path from pic_index where md5=?", (md5.lower(),)).fetchone()
+        path = row[0] if row and row[0] else ""
+        if not path or not os.path.isfile(path):
+            path = find_qq_image(md5, "", now)
+        if not path:
+            continue
+        try:
+            st = os.stat(path)
+            dst_dir = os.path.join(media_dir(), h[:2])
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = os.path.join(dst_dir, h + (os.path.splitext(path)[1].lower() or ".jpg"))
+            if not os.path.exists(dst):
+                try:
+                    os.link(path, dst)
+                except OSError:
+                    shutil.copy2(path, dst)
+        except OSError:
+            continue
+        conn.execute("update media set path=?, bytes=?, mtime=? where hash=?",
+                     (dst, int(st.st_size), int(st.st_mtime), h))
+        fixed += 1
+    conn.execute("""insert into media_cursor(source,seq) values('media_relink',?)
+        on conflict(source) do update set seq=excluded.seq""", (now,))
+    conn.commit()
+    return {"scanned": len(rows), "relinked": fixed}
+
+
+def resolve_backlog(conn, limit=120, budget=1.5, every=21600, months_back=3):
+    """把「磁盘上已经有了但当时没落上」的老图片分批补上，试过的按冷却期再试，不重复扫盘。"""
+    ensure_schema(conn)
+    now = int(time.time())
+    rows = conn.execute("""select mm.md5,mm.name,mm.bytes,mm.rowid,m.ts from msg_media mm
+        join msg m on m.rowid=mm.rowid
+        where mm.kind='image' and mm.hash is null and mm.md5<>''
+          and not exists(select 1 from media_retry r where r.rowid=mm.rowid and r.updated>?)
+        order by m.ts desc limit ?""", (now - every, limit)).fetchall()
+    if not rows:
+        return {"pending": 0, "resolved": 0, "indexed": 0}
+    started = time.time()
+    scan = index_pic_tree(conn, months_back=months_back, budget=max(budget / 4, 0.4))
+    seen = set()
+    resolved = 0
+    tried = 0
+    for md5, name, size, rowid, ts in rows:
+        if tried and time.time() - started >= budget:
+            break
+        tried += 1
+        if md5 not in seen:
+            seen.add(md5)
+            h = resolve_image(conn, md5, name, ts, size=size or 0)
+            if h:
+                conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null",
+                             (h, md5))
+                resolved += 1
+        conn.execute("insert or replace into media_retry(rowid,updated) values(?,?)", (rowid, now))
+    conn.commit()
+    return {"pending": tried, "resolved": resolved, "indexed": scan["named"],
+            "secs": round(time.time() - started, 1)}
 
 
 def attach_to_rows(conn, rows):

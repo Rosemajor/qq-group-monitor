@@ -37,6 +37,7 @@ import msg_media  # noqa: E402
 import qq_paths  # noqa: E402
 import report_features  # noqa: E402
 import rules  # noqa: E402
+import snapshot  # noqa: E402
 import user_features  # noqa: E402
 import voice_asr  # noqa: E402
 
@@ -549,6 +550,7 @@ def q_status():
         st["db_error"] = str(exc)
     st["last_poll"] = (time.strftime("%H:%M:%S", time.localtime(st["updated"]))
                        if st.get("updated") else "还没跑过")
+    st["snapshot"] = snapshot.read_progress()
     st["running"] = bool(st.get("updated") and time.time() - st["updated"] < 300)
     st["account"] = str(load_cfg().get("own_uin") or "") or None
     st["account_nick"] = None
@@ -1892,8 +1894,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 synced = msg_media.sync_missing_media(conn, 1000)
                 resolved = msg_media.resolve_pending(conn)
+                relinked = msg_media.relink_media(conn, limit=30000, budget=240, force=True)
                 return self._json({"ok": True, **synced, "resolved": synced["resolved"] + resolved["resolved"],
-                                   "pending": resolved["pending"]})
+                                   "pending": resolved["pending"], "relinked": relinked["relinked"]})
             except Exception as exc:
                 return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
             finally:
