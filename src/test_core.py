@@ -17,6 +17,7 @@ import comfy
 import db_watch
 import media_cache
 import model
+import monitor
 import msg_media
 import panel
 import poll_once
@@ -1770,6 +1771,23 @@ class ComfyTests(unittest.TestCase):
             r = comfy.ping("http://h:8188")
         self.assertFalse(r["online"])
         self.assertIn("refused", r["error"])
+
+
+class MonitorStartupTests(unittest.TestCase):
+    def test_prune_expired_candidates_removes_old_rows(self):
+        con = sqlite3.connect(":memory:")
+        con.execute("create table cand(rowid integer primary key, ts integer, judged integer default 0)")
+        now = int(time.time())
+        con.execute("insert into cand(rowid, ts) values(1, ?), (2, ?)", (now - 30 * 86400, now - 86400))
+        monitor.prune_expired_candidates(con, 20)
+        self.assertEqual([r[0] for r in con.execute("select rowid from cand order by rowid")], [2])
+        con.close()
+
+    def test_prune_expired_candidates_survives_db_error(self):
+        db = mock.MagicMock()
+        db.execute.side_effect = sqlite3.DatabaseError("database disk image is malformed")
+        monitor.prune_expired_candidates(db, 20)
+        db.rollback.assert_called_once()
 
 
 if __name__ == "__main__":

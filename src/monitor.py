@@ -61,6 +61,15 @@ def take_lock():
         return None
 
 
+def prune_expired_candidates(db, keep_days):
+    try:
+        db.execute("delete from cand where ts < ?", (time.time() - keep_days * 86400,))
+        db.commit()
+    except sqlite3.Error as exc:
+        db.rollback()
+        print(f"清理过期候选失败（继续启动）：{exc}", flush=True)
+
+
 def lower_windows_priority():
     if os.name != "nt":
         return
@@ -221,8 +230,7 @@ def main():
         return 0
     db = sqlite3.connect(OUT)
     ensure_schema(db)
-    db.execute("delete from cand where ts < ?", (time.time() - cfg.get("keep_days", 20) * 86400,))
-    db.commit()
+    prune_expired_candidates(db, cfg.get("keep_days", 20))
 
     if backfill:
         since = time.time() - backfill * 3600
