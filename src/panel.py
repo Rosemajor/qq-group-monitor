@@ -544,6 +544,23 @@ def q_status():
     st["model_name"] = os.environ.get("LLAMA_MODEL", "local-model")
     st["key_present"] = key_present()
     st["db_key_present"] = db_key_present()
+    cfg = load_cfg()
+    auto = {"enabled": bool(cfg.get("auto_fetch_images")),
+            "interval": max(1, int(cfg.get("auto_fetch_interval") or 3)),
+            "since": int(cfg.get("auto_fetch_since") or 0),
+            "today_total": 0, "today_ok": 0}
+    try:
+        day0 = int(time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)))
+        db = ro_db()
+        try:
+            row = db.execute("select count(*), coalesce(sum(ok), 0) "
+                             "from auto_fetch_attempt where ts >= ?", (day0,)).fetchone()
+            auto["today_total"], auto["today_ok"] = int(row[0]), int(row[1])
+        finally:
+            db.close()
+    except (sqlite3.Error, RuntimeError):
+        pass
+    st["auto_fetch"] = auto
     return st
 
 
@@ -650,6 +667,20 @@ def save_cfg(payload):
         if url and not re.match(r"^https?://[^\s/]+", url):
             return {"ok": False, "error": "comfy_server 要填 http:// 或 https:// 开头的地址，例如 http://127.0.0.1:8188"}
         merged["comfy_server"] = url
+    if "auto_fetch_images" in payload:
+        merged["auto_fetch_images"] = bool(payload["auto_fetch_images"])
+    if "auto_fetch_interval" in payload:
+        try:
+            merged["auto_fetch_interval"] = max(1, min(300, int(payload["auto_fetch_interval"])))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "auto_fetch_interval 必须是整数"}
+    if merged.get("auto_fetch_images"):
+        if not old.get("auto_fetch_images") or not int(old.get("auto_fetch_since") or 0):
+            merged["auto_fetch_since"] = int(time.time())
+        else:
+            merged["auto_fetch_since"] = int(old.get("auto_fetch_since") or 0)
+    else:
+        merged["auto_fetch_since"] = 0
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if os.path.exists(CFG):
         with open(CFG, "rb") as f:

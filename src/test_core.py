@@ -1773,6 +1773,117 @@ class ComfyTests(unittest.TestCase):
         self.assertIn("refused", r["error"])
 
 
+class AutoFetchTests(unittest.TestCase):
+    def _db(self):
+        db = sqlite3.connect(":memory:")
+        db.executescript(
+            "create table msg(rowid integer primary key, code integer, ts integer, srcid integer);"
+            "create table media(hash text primary key, ext text, bytes integer, copies integer,"
+            " mtime integer, src text, md5 text, path text);")
+        msg_media.ensure_schema(db)
+        return db
+
+    def _add_media(self, db, rowid, code, ts, md5="", kind="image", hash_value=None, size=10):
+        db.execute("insert or replace into msg(rowid, code, ts, srcid) values(?,?,?,0)",
+                   (rowid, code, ts))
+        db.execute("""insert or replace into msg_media(rowid,idx,kind,name,md5,sha1,bytes,width,height,hash)
+            values(?,0,?,'A.JPG',?,'',?,1,1,?)""", (rowid, kind, md5, size, hash_value))
+        db.commit()
+
+    def test_auto_fetch_due_only_monitored_groups_after_since_and_once(self):
+        db = self._db()
+        try:
+            since = 2000
+            m1, m2, m3, m4 = (hashlib.md5(b"img%d" % i).hexdigest() for i in range(1, 5))
+            self._add_media(db, 1, 100, since - 1, m1)
+            self._add_media(db, 2, 100, since + 1, m2)
+            self._add_media(db, 3, 200, since + 1, m3)
+            self._add_media(db, 4, 100, since + 2, m4, hash_value=m4)
+            self._add_media(db, 5, 100, since + 3, "")
+            self._add_media(db, 6, 100, since + 4, m3, kind="audio")
+            self._add_media(db, 7, 100, since + 5, m3)
+            due = msg_media.auto_fetch_due(db, [100], since, limit=10)
+            self.assertEqual(due, [(2, 0, m2), (7, 0, m3)])
+            self.assertEqual(msg_media.auto_fetch_due(db, [100], 0, limit=10), [])
+            msg_media.record_auto_fetch(db, m2, 2, 0, {"ok": False, "reason": "network"})
+            self.assertEqual([(r[0], r[2]) for r in msg_media.auto_fetch_due(db, [100], since, limit=10)],
+                             [(7, m3)])
+            self._add_media(db, 8, 100, since + 6, m2)
+            self.assertEqual([r[0] for r in msg_media.auto_fetch_due(db, [100], since, limit=10)], [7])
+            msg_media.record_auto_fetch(db, m3, 7, 0, {"ok": True, "source": "download"})
+            self.assertEqual(msg_media.auto_fetch_due(db, [100], since, limit=10), [])
+        finally:
+            db.close()
+
+    def test_auto_fetch_step_downloads_new_monitored_image_and_remembers(self):
+        body = b"auto-fetch-bytes" * 40
+        digest = hashlib.md5(body).hexdigest()
+        other = hashlib.md5(b"other-group-image").hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._db()
+            try:
+                since = 1000
+                self._add_media(db, 1, 100, since + 5, digest, size=len(body))
+                self._add_media(db, 2, 200, since + 5, other)
+                cfg = {"auto_fetch_images": True, "auto_fetch_interval": 3,
+                       "auto_fetch_since": since, "groups": [100]}
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "WORK", os.path.join(folder, "work")), \
+                        mock.patch.object(msg_media, "_no_proxy_get",
+                                          return_value=(body, "image/jpeg")) as getter:
+                    self.assertTrue(monitor.auto_fetch_step(db, cfg))
+                    self.assertEqual(getter.call_count, 1)
+                    self.assertTrue(getter.call_args[0][0].endswith("/0-0-" + digest.upper() + "/0"))
+                    hashes = [r[0] for r in db.execute("select hash from msg_media where rowid<=2 order by rowid")]
+                    self.assertEqual(hashes, [digest, None])
+                    self.assertFalse(monitor.auto_fetch_step(db, cfg))
+                    self.assertEqual(getter.call_count, 1)
+                    row = db.execute("select ok, reason from auto_fetch_attempt where md5=?",
+                                     (digest,)).fetchone()
+                    self.assertEqual(tuple(row), (1, "download"))
+                    cfg_off = dict(cfg, auto_fetch_images=False)
+                    self._add_media(db, 3, 100, since + 9, other)
+                    self.assertFalse(monitor.auto_fetch_step(db, cfg_off))
+                    self.assertEqual(getter.call_count, 1)
+            finally:
+                db.close()
+
+    def test_save_config_auto_fetch_since_boundary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old_cfg, old_work = panel.CFG, rules.WORK
+            try:
+                panel.CFG = os.path.join(folder, "config.json")
+                rules.WORK = folder
+                before = int(time.time())
+                on = panel.save_cfg({"auto_fetch_images": True, "auto_fetch_interval": 3})
+                self.assertTrue(on["ok"], on)
+                since = on["cfg"]["auto_fetch_since"]
+                self.assertGreaterEqual(since, before)
+                self.assertLessEqual(since, int(time.time()))
+                self.assertEqual(on["cfg"]["auto_fetch_interval"], 3)
+                again = panel.save_cfg({"auto_fetch_images": True, "score_min": 60})
+                self.assertTrue(again["ok"], again)
+                self.assertEqual(again["cfg"]["auto_fetch_since"], since)
+                off = panel.save_cfg({"auto_fetch_images": False})
+                self.assertEqual(off["cfg"]["auto_fetch_since"], 0)
+                on2 = panel.save_cfg({"auto_fetch_images": True})
+                self.assertGreater(on2["cfg"]["auto_fetch_since"], 0)
+                bad = panel.save_cfg({"auto_fetch_interval": "abc"})
+                self.assertFalse(bad["ok"])
+                self.assertIn("auto_fetch_interval", bad["error"])
+                self.assertEqual(panel.save_cfg({"auto_fetch_interval": 0})["cfg"]["auto_fetch_interval"], 1)
+                clamped = panel.save_cfg({"auto_fetch_interval": 999})
+                self.assertEqual(clamped["cfg"]["auto_fetch_interval"], 300)
+                with open(panel.CFG, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertEqual(saved["auto_fetch_interval"], 300)
+                self.assertEqual(saved["auto_fetch_since"], clamped["cfg"]["auto_fetch_since"])
+            finally:
+                panel.CFG, rules.WORK = old_cfg, old_work
+
+
 class MonitorStartupTests(unittest.TestCase):
     def test_prune_expired_candidates_removes_old_rows(self):
         con = sqlite3.connect(":memory:")

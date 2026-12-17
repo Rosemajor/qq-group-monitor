@@ -3,6 +3,32 @@
 本发布包最初从内部版本 v1.7.0 复制而来，并在开源整理中做了去个人化改造；自 v1.2.0-oss 起持续同步内部版本的新功能（每次同步仍单独做去个人化适配）。
 以下记录里的性能数字均为作者机器实测，**只作量级参考，请自行复测**。
 
+## v1.4.0-oss（2026-12-17）
+
+同步内部版本 v1.13.0：**新图片自动下载原图**（默认关闭，可选开启）。
+
+- **设置 →「图片自动下载」**：打开开关并保存后，监控进程会自动把**监控群**里新出现的未缓存图片原图下载到本地缓存
+  （写 `media` 表并回填 `msg_media.hash`，与手动点占位图成功效果相同）。
+- **范围**：只处理 `groups` 里勾选的监控群，其他群的图片一律不下载、不请求；只处理**开启之后**新落库的图片消息，
+  历史缺图不追（旧图仍靠手动点占位图或在 QQ 里翻看）。
+- **限速与重试**：默认每张间隔 3 秒（可设 1–300）；每张图**最多请求一次**，失败记进 `auto_fetch_attempt` 表后
+  不再自动重试（仍可手动点占位图重试）。
+- **下载路径**：与手动点击相同——先匿名直链，被拒再只读扫 QQ 主进程内存取会话 `rkey`；MD5 + 字节数双校验通过才入库。
+- **开关边界**：关闭→打开保存的那一刻写入 `auto_fetch_since`（只下载这之后的新图）；开着再保存不变；
+  关闭清零、后台线程空闲不请求。保存后下一轮生效，不用重启。
+- **配置三键**（`work/config.json`；`rules.DEFAULT` 自动放行）：`auto_fetch_images`（bool，默认 false）、
+  `auto_fetch_interval`（int，默认 3，夹在 1–300）、`auto_fetch_since`（unix 秒，默认 0）。
+- `/api/status` 新增 `auto_fetch: {enabled, interval, since, today_total, today_ok}`（今日按 `auto_fetch_attempt` 当天 0 点后统计）；
+  `work/monitor_out.log` 每张打印 `[HH:MM:SS] 自动下载图片 rowid=… idx=…：成功/失败（来源/原因）`。
+- **实现**：`src/monitor.py` 新增后台守护线程 `qq-autofetch`（`auto_fetch_loop`，每轮先 `refresh_paths()` 再取一张）；
+  `src/msg_media.py` 新增 `auto_fetch_due`（msg-first join，走 `msg_code_ts` 覆盖索引 + `msg_media` 主键查找）与
+  `record_auto_fetch`，新表 `auto_fetch_attempt(md5 主键, rowid, idx, ts, ok, reason)`；监控主连接、打分线程、
+  自动下载线程均为 `timeout=30` 防并发写锁。前端设置弹窗新增「图片自动下载」分区（开关、间隔、生效起点、今日统计、风控提示）。
+- 开源适配：`auto_fetch_loop` 每轮先调 `msg_media.refresh_paths()`（开源版 `qq_paths` 去个人化定位）；
+  `/api/status` 读统计时捕获 `RuntimeError`（开源包无明文库时的提示分支）。
+- 测试 92 → **95 项**（`AutoFetchTests` 3 项：候选过滤口径；下载记账、防重复、不碰非监控群、关闭即停；
+  保存配置的 since 边界与间隔校验），全部离线通过。
+
 ## v1.3.0-oss（2026-12-17）
 
 同步内部版本 v1.12.0：去掉本地 HTTP 网页面板，改成「Python 引擎 + 原生桌面壳」的桌面应用。
@@ -182,3 +208,5 @@
 | v1.10.0 | ComfyUI 一键出图（`src/comfy.py`、`/api/comfy/*`、气泡「出图」按钮、工作流/旋钮/种子/LoRA/在线探测/出图记录）；消息台视图优化（侧栏签名重建、群名隐藏、图片墙增量、日志只看异常、状态页空值、群搜索、API 文档、CT-Agent Markdown） |
 | v1.11.0 | 占位图点击下载原图（`POST /api/media/fetch`：本地重查 → 匿名直链 → 只读扫 QQ 主进程内存取 rkey 走 NT 原图地址，MD5+字节数双校验入库）；可缩放原图查看器（5%–1600%） |
 | v1.11.1 | 启动清理抽成 `prune_expired_candidates()`（出错只打印并回滚、继续启动）；`run_monitor.bat` 超过 50 MB 把 `monitor_out.log` 轮转为 `monitor_out.old.log` |
+| v1.12.0 | 去掉本地 HTTP 网页面板，改「Python 引擎 + PySide6 原生桌面壳」：`qqmon://` 自定义协议进程内路由、SSE 分块回写、原生对话框/通知小窗、`QLockFile` 单实例，全程不监听端口 |
+| v1.13.0 | 新图片自动下载原图（设置 →「图片自动下载」，默认关闭）：仅监控群、仅开启后的新图、每张最多一次、默认 3 秒/张、失败不自动重试；`auto_fetch_images/interval/since` 三键、`auto_fetch_attempt` 表、`qq-autofetch` 后台线程 |

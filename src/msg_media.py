@@ -87,6 +87,10 @@ def ensure_schema(conn):
         source text primary key, seq integer not null default 0)""")
     conn.execute("""create table if not exists media_retry(
         rowid integer primary key, updated integer not null default 0)""")
+    conn.execute("""create table if not exists auto_fetch_attempt(
+        md5 text primary key, rowid integer not null, idx integer not null,
+        ts integer not null default 0, ok integer not null default 0,
+        reason text not null default '')""")
     conn.commit()
 
 
@@ -1569,6 +1573,33 @@ def resolve_backlog(conn, limit=120, budget=1.5, every=21600, months_back=3):
             "secs": round(time.time() - started, 1)}
 
 
+def auto_fetch_due(conn, groups, since, limit=1):
+    """自动下载候选：开启时刻之后落库、属于监控群、尚未缓存、且这张图（按 md5）从没自动试过。"""
+    codes = sorted({int(g) for g in (groups or [])})
+    if not codes or not since:
+        return []
+    marks = ",".join(["?"] * len(codes))
+    rows = conn.execute(
+        f"""select mm.rowid, mm.idx, lower(mm.md5) from msg m
+            join msg_media mm on mm.rowid = m.rowid
+            where m.ts >= ? and m.code in ({marks})
+              and mm.kind = 'image' and mm.hash is null and coalesce(mm.md5, '') <> ''
+              and not exists(select 1 from auto_fetch_attempt a where a.md5 = lower(mm.md5))
+            order by m.ts, mm.rowid, mm.idx limit ?""",
+        [int(since)] + codes + [int(limit)]).fetchall()
+    return [(int(r[0]), int(r[1]), r[2]) for r in rows]
+
+
+def record_auto_fetch(conn, md5, rowid, idx, result):
+    conn.execute(
+        "insert or replace into auto_fetch_attempt(md5, rowid, idx, ts, ok, reason) "
+        "values(?,?,?,?,?,?)",
+        (str(md5).lower(), int(rowid), int(idx), int(time.time()),
+         1 if result.get("ok") else 0,
+         str(result.get("source") or result.get("reason") or "")))
+    conn.commit()
+
+
 def attach_to_rows(conn, rows):
     if not rows:
         return
@@ -1806,10 +1837,12 @@ def _rkey_fail_message(via):
 
 
 def fetch_original(conn, rowid, idx):
-    """用户点「图片未缓存」占位图时：先重查本地缓存，再对这张图试一次 QQ 图床匿名直链，
+    """下载一张未缓存图片的原图（手动点占位图，或自动下载线程触发）：
+    先重查本地缓存，再对这张图试一次 QQ 图床匿名直链，
     匿名直链被拒的新式（NT）图片再带 QQ 登录会话的 rkey 试一次。
 
-    自动回补仍是纯本地；只有用户手动点某一张图，才会为这一张发网络请求。
+    自动回补（匹配本机已落盘文件）仍是纯本地；只有手动点某一张图、或开启自动下载后
+    对监控群开启后新落库的图，才会发起网络请求。
     """
     ensure_schema(conn)
     row = conn.execute("""select mm.kind, mm.name, mm.md5, mm.bytes, mm.hash, coalesce(m.ts, 0)

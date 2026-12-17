@@ -40,6 +40,9 @@ DEFAULT = {
     "notifications": {"enabled": False, "min_score": 85, "groups": [],
                       "quiet_start": 23, "quiet_end": 8},
     "comfy_server": "",
+    "auto_fetch_images": False,
+    "auto_fetch_interval": 3,
+    "auto_fetch_since": 0,
 }
 
 

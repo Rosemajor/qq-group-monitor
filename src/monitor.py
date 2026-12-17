@@ -177,9 +177,59 @@ def judge_pending(db, cfg, max_calls=None):
 
 
 def judge_pending_worker(cfg, max_calls):
-    db = sqlite3.connect(OUT)
+    db = sqlite3.connect(OUT, timeout=30)
     try:
         return judge_pending(db, cfg, max_calls)
+    finally:
+        db.close()
+
+
+AUTO_FETCH_IDLE_WAIT = 2.0
+
+
+def auto_fetch_step(db, cfg):
+    """自动下载一张到期的未缓存新图（仅监控群、仅开启后的新图），每张图最多试一次。"""
+    if not cfg.get("auto_fetch_images"):
+        return False
+    since = int(cfg.get("auto_fetch_since") or 0)
+    if not since or not cfg.get("groups"):
+        return False
+    rows = msg_media.auto_fetch_due(db, cfg["groups"], since, limit=1)
+    if not rows:
+        return False
+    rowid, idx, md5 = rows[0]
+    try:
+        res = msg_media.fetch_original(db, rowid, idx)
+    except Exception as exc:
+        res = {"ok": False, "reason": "error", "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        msg_media.record_auto_fetch(db, md5, rowid, idx, res)
+    except sqlite3.Error as exc:
+        print(f"[{time.strftime('%H:%M:%S')}] 自动下载记账失败：{exc}", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] 自动下载图片 rowid={rowid} idx={idx}："
+          f"{'成功' if res.get('ok') else '失败'}（{res.get('source') or res.get('reason')}）",
+          flush=True)
+    return True
+
+
+def auto_fetch_loop(stop):
+    """后台常驻：单线程按 auto_fetch_interval 限速，自动下载新图片原图。"""
+    db = sqlite3.connect(OUT, timeout=30)
+    try:
+        msg_media.ensure_schema(db)
+        while not stop.is_set():
+            cfg = rules.load()
+            started = time.time()
+            tried = False
+            try:
+                msg_media.refresh_paths()
+                tried = auto_fetch_step(db, cfg)
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] 自动下载异常：{type(exc).__name__} {exc}",
+                      flush=True)
+            interval = max(1, int(cfg.get("auto_fetch_interval") or 3))
+            wait = max(1.0, interval - (time.time() - started)) if tried else AUTO_FETCH_IDLE_WAIT
+            stop.wait(wait)
     finally:
         db.close()
 
@@ -228,7 +278,7 @@ def main():
     if not lock and not once and not fill_only:
         print("已有一个监控在跑（127.0.0.1:8899 被占用），本次直接退出，不算错误")
         return 0
-    db = sqlite3.connect(OUT)
+    db = sqlite3.connect(OUT, timeout=30)
     ensure_schema(db)
     prune_expired_candidates(db, cfg.get("keep_days", 20))
 
@@ -280,6 +330,9 @@ def main():
     model_ok = True
     judge_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qq-judge")
     judge_future = None
+    fetch_stop = threading.Event()
+    threading.Thread(target=auto_fetch_loop, args=(fetch_stop,), daemon=True,
+                     name="qq-autofetch").start()
     try:
         while True:
             t0 = time.time()
@@ -360,6 +413,7 @@ def main():
                 time.sleep(20)
             first = False
     finally:
+        fetch_stop.set()
         judge_executor.shutdown(wait=False, cancel_futures=True)
         watcher.close()
         db.close()

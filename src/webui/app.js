@@ -2939,6 +2939,7 @@ addEventListener('message', async (e) => {
 const SET_ICONS = {
   look: '<circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1"/><circle cx="14" cy="9" r="1"/><circle cx="15.5" cy="13" r="1"/>',
   monitor: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  fetch: '<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>',
   notify: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
   ai: '<path d="M12 3l1.8 4.6L18 9.4l-4.2 1.8L12 16l-1.8-4.8L6 9.4l4.2-1.8z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/>',
   decrypt: '<circle cx="8" cy="14" r="4"/><path d="M11 11l8-8M16 6l3 3M13 9l2 2"/>',
@@ -2948,7 +2949,7 @@ const SET_ICONS = {
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
 };
 const SET_SECTIONS = [
-  ['look', '外观'], ['monitor', '监控与打分'], ['notify', '桌面通知'], ['ai', 'AI 接入'],
+  ['look', '外观'], ['monitor', '监控与打分'], ['fetch', '图片自动下载'], ['notify', '桌面通知'], ['ai', 'AI 接入'],
   ['decrypt', '数据解密'], ['cache', '缓存位置'], ['disk', '数据管理'], ['plugins', '插件'], ['about', '关于'],
 ];
 let setSection = 'look';
@@ -3019,6 +3020,30 @@ async function renderSettingsSection() {
     }
     box.append(c);
     box.append(el('div', 'ct-hint', '监控范围与词表在「监控规则」页改；这里改完要点右下角保存，下一轮自动生效。'));
+    return;
+  }
+  if (setSection === 'fetch') {
+    if (!setCfg) setCfg = JSON.parse(JSON.stringify(S.cfg || await jget('/api/config')));
+    if (!S.status) { try { S.status = await jget('/api/status'); } catch (_) {} }
+    const af = (S.status && S.status.auto_fetch) || {};
+    const c = card('新图片自动下载原图');
+    const sw = el('label', 'ct-switch');
+    const swCb = el('input'); swCb.type = 'checkbox'; swCb.checked = !!setCfg.auto_fetch_images;
+    sw.append(swCb, el('span'), document.createTextNode(' 启用'));
+    swCb.onchange = () => { setCfg.auto_fetch_images = swCb.checked; markDirty(); };
+    const iv = num(setCfg.auto_fetch_interval == null ? 3 : setCfg.auto_fetch_interval, 1, 300,
+      v => { setCfg.auto_fetch_interval = v; markDirty(); });
+    iv.style.width = '90px';
+    c.append(setRow('开关', sw), setRow('每张间隔（秒）', iv));
+    const since = Number(setCfg.auto_fetch_since) || af.since || 0;
+    if (since) {
+      const t = new Date(since * 1000);
+      const p2 = n => String(n).padStart(2, '0');
+      c.append(setRow('生效起点', `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}（只下载这之后的新图）`));
+    }
+    if (af.today_total != null) c.append(setRow('今日自动下载', `成功 ${af.today_ok ?? 0} 张 / 尝试 ${af.today_total} 张`));
+    box.append(c);
+    box.append(el('div', 'ct-hint', '只处理「监控规则」里勾选的群、且只处理开启之后新落库的图片消息：每张图最多请求一次（先匿名直链，被拒才带只读取得的 rkey），失败的不会自动重试（仍可手动点占位图重试）。开启期间监控进程会向 QQ 图床发请求，请留意频率与风控；关闭后立即停止。改完点右下角保存，下一轮生效。'));
     return;
   }
   if (setSection === 'notify') {
