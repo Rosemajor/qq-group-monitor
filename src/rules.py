@@ -39,6 +39,7 @@ DEFAULT = {
     "group_rules": {},
     "notifications": {"enabled": False, "min_score": 85, "groups": [],
                       "quiet_start": 23, "quiet_end": 8},
+    "comfy_server": "",
 }
 
 

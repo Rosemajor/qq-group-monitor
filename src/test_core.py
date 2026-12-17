@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import comfy
 import db_watch
 import media_cache
 import model
@@ -25,22 +26,22 @@ import snapshot
 import user_features
 import voice_asr
 
+# 用例里的消息时间必须落在同步的 days 窗口内，写死绝对时间戳会在两周后自己过期
+TS_RECENT = int(time.time()) - 3600
+
 
 class FunnelCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_path = panel.FUNNEL_TOTALS_FILE
         self.old_totals = panel._FUNNEL_TOTALS
-        self.old_refreshing = panel._FUNNEL_TOTALS_REFRESHING
         panel.FUNNEL_TOTALS_FILE = os.path.join(self.tmp.name, "funnel.json")
         panel._FUNNEL_TOTALS = {"ts": 0.0, "groups": (), "total_all": 0, "total_watch": 0,
                                 "loading": False}
-        panel._FUNNEL_TOTALS_REFRESHING = False
 
     def tearDown(self):
         panel.FUNNEL_TOTALS_FILE = self.old_path
         panel._FUNNEL_TOTALS = self.old_totals
-        panel._FUNNEL_TOTALS_REFRESHING = self.old_refreshing
         self.tmp.cleanup()
 
     def test_fresh_disk_cache_avoids_expensive_count(self):
@@ -59,16 +60,16 @@ class FunnelCacheTests(unittest.TestCase):
                          (100, 40, False))
         thread.assert_not_called()
 
-    def test_missing_cache_returns_loading_and_refreshes_in_background(self):
+    def test_missing_cache_returns_loading_without_scanning(self):
         class DB:
             def execute(self, *_args):
-                raise AssertionError("无缓存时不应同步扫描消息表")
+                raise AssertionError("无缓存时不应在面板进程里扫描消息表")
 
         with mock.patch.object(panel.threading, "Thread") as thread:
             result = panel.funnel_totals(DB(), (123,))
         self.assertTrue(result["loading"])
         self.assertEqual((result["total_all"], result["total_watch"]), (0, 0))
-        thread.assert_called_once()
+        thread.assert_not_called()
 
 
 class FilterTests(unittest.TestCase):
@@ -289,6 +290,27 @@ class CachePathTests(unittest.TestCase):
                 self.assertIn("完整路径", bad["error"])
             finally:
                 panel.CFG = old_cfg
+
+    def test_save_config_validates_comfy_server(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old_cfg, old_work = panel.CFG, rules.WORK
+            try:
+                panel.CFG = os.path.join(folder, "config.json")
+                rules.WORK = folder
+                ok = panel.save_cfg({"comfy_server": " http://127.0.0.1:8188/ "})
+                self.assertTrue(ok["ok"], ok)
+                self.assertEqual(ok["cfg"]["comfy_server"], "http://127.0.0.1:8188")
+                with open(panel.CFG, encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle)["comfy_server"], "http://127.0.0.1:8188")
+                bad = panel.save_cfg({"comfy_server": "127.0.0.1:8188"})
+                self.assertFalse(bad["ok"])
+                self.assertIn("http://", bad["error"])
+                self.assertFalse(panel.save_cfg({"comfy_server": 123})["ok"])
+                cleared = panel.save_cfg({"comfy_server": ""})
+                self.assertTrue(cleared["ok"], cleared)
+                self.assertEqual(cleared["cfg"]["comfy_server"], "")
+            finally:
+                panel.CFG, rules.WORK = old_cfg, old_work
 
 
 class ModelKeyTests(unittest.TestCase):
@@ -548,7 +570,7 @@ class MediaMappingTests(unittest.TestCase):
 
         class Cur:
             def fetchall(self):
-                return [(mid, 123, 1795711918, 2, 0, "u", blob)]
+                return [(mid, 123, TS_RECENT, 2, 0, "u", blob)]
 
         class Raw:
             def execute(self, _sql, _args=None):
@@ -569,6 +591,151 @@ class MediaMappingTests(unittest.TestCase):
             self.assertEqual(stats["rowids"], [mid])
             row = db.execute("select srcid,text from msg where rowid=?", (mid,)).fetchone()
             self.assertEqual(row, (mid, "[图片]"))
+        finally:
+            db.close()
+
+    def test_raw_history_backfills_media_messages_missing_from_fts(self):
+        def varint(n):
+            out = bytearray()
+            while n >= 128:
+                out.append((n & 127) | 128)
+                n >>= 7
+            out.append(n)
+            return bytes(out)
+
+        def field(num, data):
+            return varint((num << 3) | 2) + varint(len(data)) + data
+
+        image = varint(45002 << 3) + varint(2) + field(45402, b"cached.jpg")
+        blob = field(40800, image)
+        mid = 7712523966007727540
+        db = sqlite3.connect(":memory:")
+        db.execute("""create table msg(rowid integer primary key,code integer,ts integer,uid text,
+            sender text,kind integer,sub integer,text text,extra text,srcid integer)""")
+        db.execute("create table media(md5 text)")
+
+        class Cur:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+            def fetchone(self):
+                return (644736,)
+
+        class Raw:
+            def __init__(self):
+                self.rows = [(mid, TS_RECENT, 2, 0, "u", blob, 644700)]
+
+            def execute(self, _sql, _args=None):
+                if 'max("40003")' in _sql:
+                    return Cur(None)
+                return Cur([] if " asc " in _sql else self.rows)
+
+            def close(self):
+                pass
+
+        try:
+            with mock.patch.object(msg_media, "sync_raw_snapshot", return_value=True), \
+                    mock.patch("snapshot.open_enc", return_value=Raw()), \
+                    mock.patch.object(msg_media, "RAW_DB", __file__), \
+                    mock.patch.object(msg_media, "_sync_mappings", return_value={
+                        "media": 1, "resolved": 1, "processed": [mid], "deferred": False}):
+                stats = msg_media.sync_raw_history(db, [123], per_group=10, budget=5.0)
+            self.assertEqual(stats["inserted"], 1)
+            self.assertEqual(stats["scanned"], 1)
+            row = db.execute("select srcid,text from msg where rowid=?", (mid,)).fetchone()
+            self.assertEqual(row, (mid, "[图片]"))
+            cursor = db.execute("select seq from media_cursor where source='raw_hist_123'").fetchone()
+            self.assertEqual(cursor, (644700,))
+        finally:
+            db.close()
+
+    def test_raw_history_skips_messages_already_in_stream(self):
+        def varint(n):
+            out = bytearray()
+            while n >= 128:
+                out.append((n & 127) | 128)
+                n >>= 7
+            out.append(n)
+            return bytes(out)
+
+        def field(num, data):
+            return varint((num << 3) | 2) + varint(len(data)) + data
+
+        image = varint(45002 << 3) + varint(2) + field(45402, b"mixed.jpg")
+        text_el = varint(45002 << 3) + varint(1) + field(45101, b"mixed")
+        blob = field(40800, text_el) + field(40800, image)
+        mid = 7712523966007727541
+        db = sqlite3.connect(":memory:")
+        db.execute("""create table msg(rowid integer primary key,code integer,ts integer,uid text,
+            sender text,kind integer,sub integer,text text,extra text,srcid integer)""")
+        db.execute(f"insert into msg values(55,123,{TS_RECENT},'u','',2,1,'mixed','',NULL)")
+        db.execute("create table media(md5 text)")
+
+        class Cur:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+            def fetchone(self):
+                return (644736,)
+
+        class Raw:
+            def execute(self, _sql, _args=None):
+                if 'max("40003")' in _sql:
+                    return Cur(None)
+                return Cur([] if " asc " in _sql
+                           else [(mid, TS_RECENT, 2, 1, "u", blob, 644700)])
+
+            def close(self):
+                pass
+
+        try:
+            with mock.patch.object(msg_media, "sync_raw_snapshot", return_value=True), \
+                    mock.patch("snapshot.open_enc", return_value=Raw()), \
+                    mock.patch.object(msg_media, "RAW_DB", __file__), \
+                    mock.patch.object(msg_media, "_sync_mappings", return_value={
+                        "media": 1, "resolved": 0, "processed": [55], "deferred": False}) as sync:
+                stats = msg_media.sync_raw_history(db, [123], per_group=10, budget=5.0)
+            self.assertEqual(stats["inserted"], 0)
+            self.assertEqual(db.execute("select count(*) from msg").fetchone()[0], 1)
+            self.assertEqual(sync.call_args.args[1][0][0], 55)
+        finally:
+            db.close()
+
+    def test_raw_history_new_cursor_starts_near_tip(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("""create table msg(rowid integer primary key,code integer,ts integer,uid text,
+            sender text,kind integer,sub integer,text text,extra text,srcid integer)""")
+        db.execute("create table media(md5 text)")
+
+        class Cur:
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return (617554,)
+
+        class Raw:
+            def execute(self, _sql, _args=None):
+                return Cur()
+
+            def close(self):
+                pass
+
+        try:
+            with mock.patch.object(msg_media, "sync_raw_snapshot", return_value=True), \
+                    mock.patch("snapshot.open_enc", return_value=Raw()), \
+                    mock.patch.object(msg_media, "RAW_DB", __file__):
+                msg_media.sync_raw_history(db, [123], per_group=10, budget=5.0)
+            new = db.execute("select seq from media_cursor where source='raw_new_123'").fetchone()
+            # 起点必须落在最新附近（tip-lookback），否则回补开始后新增的图片消息永远追不到
+            self.assertIsNotNone(new)
+            self.assertEqual(new[0], 617554 - msg_media.RAW_NEW_LOOKBACK)
         finally:
             db.close()
 
@@ -821,6 +988,213 @@ class MediaMappingTests(unittest.TestCase):
             self.assertTrue(all(r["kind"] == "image" and not r["md5"] and r["hash"] is None for r in rows[:-1]))
         finally:
             db.close()
+
+
+    def _fetch_db(self, digest, size, existing_hash=None):
+        db = sqlite3.connect(":memory:")
+        db.executescript("create table msg(rowid integer primary key, ts integer, srcid integer);"
+                         "create table media(hash text primary key, ext text, bytes integer,"
+                         " copies integer, mtime integer, src text, md5 text, path text);")
+        msg_media.ensure_schema(db)
+        db.execute("insert into msg values(1,?,0)", (int(time.time()),))
+        db.execute("""insert into msg_media(rowid,idx,kind,name,md5,sha1,bytes,width,height,hash)
+            values(1,0,'image','A.JPG',?,'',?,100,80,?)""", (digest, size, existing_hash))
+        return db
+
+    def test_fetch_original_downloads_anon_gchatpic_and_updates_rows(self):
+        body = b"gchatpic-bytes" * 50
+        digest = hashlib.md5(body).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest, len(body))
+            try:
+                db.execute("""insert into msg_media(rowid,idx,kind,name,md5,sha1,bytes,width,height,hash)
+                    values(2,0,'image','A.JPG',?,'',?,100,80,null)""", (digest, len(body)))
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "WORK", os.path.join(folder, "work")), \
+                        mock.patch.object(msg_media, "_no_proxy_get",
+                                          return_value=(body, "image/jpeg")) as getter:
+                    r = msg_media.fetch_original(db, 1, 0)
+                self.assertTrue(r["ok"])
+                self.assertEqual((r["source"], r["hash"]), ("download", digest))
+                self.assertTrue(getter.call_args[0][0].endswith("/0-0-" + digest.upper() + "/0"))
+                stored = db.execute("select path, md5 from media where hash=?", (digest,)).fetchone()
+                self.assertTrue(stored and os.path.isfile(stored[0]))
+                with open(stored[0], "rb") as handle:
+                    self.assertEqual(handle.read(), body)
+                hashes = [h[0] for h in db.execute("select hash from msg_media order by rowid")]
+                self.assertEqual(hashes, [digest, digest])
+                self.assertEqual(os.listdir(os.path.join(folder, "work", "media_fetch_tmp")), [])
+                rows = [{"rowid": 1}]
+                msg_media.attach_to_rows(db, rows)
+                self.assertEqual(rows[0]["media"][0]["idx"], 0)
+            finally:
+                db.close()
+
+    def test_fetch_original_returns_cached_without_network(self):
+        body = b"cached-bytes" * 10
+        digest = hashlib.md5(body).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest, len(body), existing_hash=digest)
+            try:
+                stored = os.path.join(folder, "media", digest[:2], digest + ".jpg")
+                os.makedirs(os.path.dirname(stored))
+                with open(stored, "wb") as handle:
+                    handle.write(body)
+                db.execute("insert into media(hash,ext,bytes,copies,mtime,src,md5,path) values(?,?,?,1,0,?,?,?)",
+                           (digest, ".jpg", len(body), stored, digest, stored))
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "_no_proxy_get",
+                                          side_effect=AssertionError("不应联网")):
+                    r = msg_media.fetch_original(db, 1, 0)
+                self.assertTrue(r["ok"])
+                self.assertEqual((r["source"], r["hash"]), ("cached", digest))
+            finally:
+                db.close()
+
+    def test_fetch_original_reports_rkey_required_on_404(self):
+        digest = hashlib.md5(b"never-downloaded").hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest, 16)
+            try:
+                err = msg_media.urllib.error.HTTPError("https://x", 404, "Not Found", {}, None)
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "_no_proxy_get", side_effect=err):
+                    r = msg_media.fetch_original(db, 1, 0)
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["reason"], "rkey_required")
+                self.assertIsNone(db.execute("select hash from msg_media where rowid=1").fetchone()[0])
+            finally:
+                db.close()
+
+    def test_fetch_original_rejects_md5_mismatch(self):
+        body = b"expected" * 20
+        digest = hashlib.md5(body).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest, len(body))
+            try:
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "WORK", os.path.join(folder, "work")), \
+                        mock.patch.object(msg_media, "_no_proxy_get",
+                                          return_value=(b"tampered" * 20, "image/jpeg")):
+                    r = msg_media.fetch_original(db, 1, 0)
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["reason"], "mismatch")
+                self.assertIsNone(db.execute("select hash from msg_media where rowid=1").fetchone()[0])
+                self.assertIsNone(db.execute("select hash from media where hash=?", (digest,)).fetchone())
+            finally:
+                db.close()
+
+    def test_nt_url_from_blob_extracts_spec0_url_and_host(self):
+        digest = hashlib.md5(b"x").hexdigest()
+
+        def varint(n):
+            out = b""
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out += bytes([b | 0x80])
+                else:
+                    return out + bytes([b])
+
+        def fv(num, val):
+            return varint(num << 3) + varint(val)
+
+        def fb(num, data):
+            return varint((num << 3) | 2) + varint(len(data)) + data
+
+        path = b"/download?appid=1407&fileid=FILE1&spec=0"
+        host = b"multimedia.nt.qq.com.cn"
+        base = fv(45002, 2) + fb(45406, bytes.fromhex(digest)) + fb(45804, path)
+        self.assertEqual(msg_media._nt_url_from_blob(base + fb(45816, host), digest),
+                         (host.decode(), path.decode()))
+        self.assertEqual(msg_media._nt_url_from_blob(base, digest), (host.decode(), path.decode()))
+        self.assertIsNone(msg_media._nt_url_from_blob(base + fb(45816, host), "0" * 32))
+
+    def test_fetch_original_uses_qq_rkey_when_anonymous_rejected(self):
+        body_a = b"nt-original-a" * 40
+        body_b = b"nt-original-b" * 30
+        digest_a, digest_b = hashlib.md5(body_a).hexdigest(), hashlib.md5(body_b).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest_a, len(body_a))
+            try:
+                db.execute("insert into msg_media(rowid,idx,kind,name,md5,sha1,bytes,width,height,hash)"
+                           " values(2,0,'image','B.PNG',?,'',?,100,80,null)", (digest_b, len(body_b)))
+                err = msg_media.urllib.error.HTTPError("https://x", 400, "Bad Request", {}, None)
+                calls = []
+
+                def fake_get(url, timeout=12, limit=40 * 1024 * 1024):
+                    calls.append(url)
+                    if "/0-0-" in url:
+                        raise err
+                    if url.endswith("&rkey=GOODKEY"):
+                        return (body_a if "FD_A" in url else body_b), "image/png"
+                    raise err
+
+                msg_media._RKEY_STATE.update(rkey="", ts=0.0)
+
+                def fake_info(conn, rowid, md5):
+                    return ("multimedia.nt.qq.com.cn",
+                            f"/download?appid=1407&fileid=FD_{'A' if md5 == digest_a else 'B'}&spec=0")
+
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "WORK", os.path.join(folder, "work")), \
+                        mock.patch.object(msg_media, "_nt_original_info", side_effect=fake_info), \
+                        mock.patch.object(msg_media, "_scan_qq_rkeys", return_value=["OLDKEY", "GOODKEY"]), \
+                        mock.patch.object(msg_media, "_no_proxy_get", side_effect=fake_get):
+                    r = msg_media.fetch_original(db, 1, 0)
+                    self.assertTrue(r["ok"], r)
+                    self.assertEqual((r["source"], r["hash"]), ("download", digest_a))
+                    self.assertIn("https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FD_A&spec=0&rkey=GOODKEY",
+                                  calls)
+                    self.assertEqual(msg_media._RKEY_STATE["rkey"], "GOODKEY")
+                    self.assertTrue(os.path.isfile(db.execute("select path from media where hash=?",
+                                                              (digest_a,)).fetchone()[0]))
+                    calls.clear()
+                    with mock.patch.object(msg_media, "_scan_qq_rkeys",
+                                          side_effect=AssertionError("第二次应复用缓存的 rkey")):
+                        r2 = msg_media.fetch_original(db, 2, 0)
+                    self.assertTrue(r2["ok"], r2)
+                    self.assertEqual(r2["hash"], digest_b)
+                    nt_calls = [c for c in calls if c.startswith("https://multimedia.nt.qq.com.cn")]
+                    self.assertEqual(nt_calls, [
+                        "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FD_B&spec=0&rkey=GOODKEY"])
+            finally:
+                msg_media._RKEY_STATE.update(rkey="", ts=0.0)
+                db.close()
+
+    def test_fetch_original_reports_rkey_required_without_qq_rkey(self):
+        digest = hashlib.md5(b"no-qq-running").hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            db = self._fetch_db(digest, 16)
+            try:
+                err = msg_media.urllib.error.HTTPError("https://x", 400, "Bad Request", {}, None)
+                msg_media._RKEY_STATE.update(rkey="", ts=0.0)
+                with mock.patch.object(msg_media, "media_dir", return_value=os.path.join(folder, "media")), \
+                        mock.patch.object(msg_media, "PIC", os.path.join(folder, "pic")), \
+                        mock.patch.object(msg_media, "EMOJI_PIC", os.path.join(folder, "emoji")), \
+                        mock.patch.object(msg_media, "_nt_original_info",
+                                          return_value=("multimedia.nt.qq.com.cn",
+                                                        "/download?appid=1407&fileid=FD1&spec=0")), \
+                        mock.patch.object(msg_media, "_scan_qq_rkeys", return_value=[]), \
+                        mock.patch.object(msg_media, "_no_proxy_get", side_effect=err):
+                    r = msg_media.fetch_original(db, 1, 0)
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["reason"], "rkey_required")
+                self.assertIn("QQ 正在运行", r["error"])
+                self.assertIsNone(db.execute("select hash from msg_media where rowid=1").fetchone()[0])
+            finally:
+                db.close()
 
 
 class EventWatchTests(unittest.TestCase):
@@ -1190,6 +1564,212 @@ class IncrementalMediaTests(unittest.TestCase):
             self.assertEqual(db.execute("select seq from media_cursor").fetchone()[0], 2)
         finally:
             db.close()
+
+
+class ComfyTests(unittest.TestCase):
+    """工作流解析、提示词注入与增删，不联网、不真的提交任务。"""
+
+    GRAPH = {
+        "65": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m.safetensors"}},
+        "67": {"class_type": "CLIPTextEncode", "inputs": {"text": "旧提示词"}},
+        "68": {"class_type": "CLIPTextEncode", "inputs": {"text": ["67", 1]}},
+        "70": {"class_type": "KSampler", "inputs": {"seed": ["99", 0], "steps": 20}},
+        "99": {"class_type": "Seed (rgthree)", "inputs": {"seed": -1}},
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_store = comfy.STORE
+        comfy.STORE = self.tmp.name
+        self.db = sqlite3.connect(":memory:")
+        comfy.ensure_schema(self.db)
+
+    def tearDown(self):
+        self.db.close()
+        comfy.STORE = self.old_store
+        self.tmp.cleanup()
+
+    def test_parse_graph_rejects_browser_saved_format(self):
+        saved = json.dumps({"nodes": [{"id": 1}], "links": []})
+        with self.assertRaises(ValueError) as ctx:
+            comfy.parse_graph(saved)
+        self.assertIn("导出 API", str(ctx.exception))
+
+    def test_parse_graph_keeps_only_real_nodes(self):
+        text = json.dumps({"67": self.GRAPH["67"], "extra": {"no_class": 1}, "ver": 3})
+        self.assertEqual(list(comfy.parse_graph(text)), ["67"])
+
+    def test_parse_graph_missing_path_tells_what_to_do(self):
+        with self.assertRaises(ValueError) as ctx:
+            comfy.parse_graph(os.path.join(self.tmp.name, "nope.json"))
+        self.assertIn("这个路径不存在", str(ctx.exception))
+
+    def test_find_prompt_nodes_skips_wired_inputs(self):
+        found = comfy.find_prompt_nodes(self.GRAPH)
+        self.assertEqual(found, [("67", "CLIPTextEncode", "text", "旧提示词")])
+
+    def test_pick_prompt_node_prefers_known_text_types(self):
+        graph = {"5": {"class_type": "SomeCustom", "inputs": {"text": "a"}},
+                 "9": {"class_type": "CLIPTextEncode", "inputs": {"text": "b"}}}
+        self.assertEqual(comfy.pick_prompt_node(graph), "9")
+
+    def test_add_list_build_remove_roundtrip(self):
+        wid = comfy.add_workflow(self.db, json.dumps(self.GRAPH), name="Krea2 白玉AIO 生图")
+        rows = comfy.list_workflows(self.db)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["id"], rows[0]["prompt_node"], rows[0]["exists"]), (wid, "67", True))
+        graph, name, node, seed = comfy.build_prompt(self.db, wid, "为了盈利，可能标着GPT")
+        self.assertEqual((name, node), ("Krea2 白玉AIO 生图", "67"))
+        self.assertEqual(graph["67"]["inputs"]["text"], "为了盈利，可能标着GPT")
+        self.assertEqual(graph["68"]["inputs"]["text"], ["67", 1])
+        self.assertTrue(comfy.remove_workflow(self.db, wid))
+        self.assertEqual(comfy.list_workflows(self.db), [])
+        self.assertEqual(os.listdir(comfy.STORE), [])
+        self.assertFalse(comfy.remove_workflow(self.db, wid))
+
+    def test_build_prompt_applies_overrides(self):
+        wid = comfy.add_workflow(self.db, json.dumps(self.GRAPH), name="wf")
+        graph, _n, _node, _seed = comfy.build_prompt(self.db, wid, "x", {"70": {"steps": 4}})
+        self.assertEqual(graph["70"]["inputs"]["steps"], 4)
+
+    def test_seed_minus_one_becomes_random_each_time(self):
+        wid = comfy.add_workflow(self.db, json.dumps(self.GRAPH), name="wf")
+        g1, _n, _node, s1 = comfy.build_prompt(self.db, wid, "x")
+        g2, _n, _node, s2 = comfy.build_prompt(self.db, wid, "x")
+        self.assertGreaterEqual(g1["99"]["inputs"]["seed"], 0)
+        self.assertEqual(s1, g1["99"]["inputs"]["seed"])
+        self.assertNotEqual(g1["99"]["inputs"]["seed"], g2["99"]["inputs"]["seed"])
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(g1["70"]["inputs"]["seed"], ["99", 0])
+
+    def test_explicit_seed_wins_and_fixed_seed_untouched(self):
+        wid = comfy.add_workflow(self.db, json.dumps(self.GRAPH), name="wf")
+        graph, _n, _node, used = comfy.build_prompt(self.db, wid, "x", seed=42)
+        self.assertEqual((used, graph["99"]["inputs"]["seed"]), (42, 42))
+        fixed = {"67": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+                 "70": {"class_type": "KSampler", "inputs": {"seed": 777, "steps": 8, "cfg": 1.0}}}
+        wid2 = comfy.add_workflow(self.db, json.dumps(fixed), name="fixed")
+        graph, _n, _node, used = comfy.build_prompt(self.db, wid2, "y")
+        self.assertEqual((used, graph["70"]["inputs"]["seed"]), (None, 777))
+
+    def test_knobs_found_from_graph_and_schema(self):
+        graph = dict(self.GRAPH)
+        graph["70"] = {"class_type": "KSampler",
+                       "inputs": {"seed": ["99", 0], "steps": 8, "cfg": 1.0, "model": ["65", 0]}}
+        graph["98"] = {"class_type": "TTResolutionSelector", "inputs": {"resolution": "1920x1080 (16:9) (横屏)"}}
+        schema = {"KSampler": {"steps": {"kind": "int", "min": 1, "max": 10000},
+                               "cfg": {"kind": "float", "min": 0.0, "max": 100.0}},
+                  "TTResolutionSelector": {"resolution": {"kind": "enum",
+                                                          "options": ["1024x1024 (1:1) (方形)", "1920x1080 (16:9) (横屏)"]}}}
+        knobs = comfy.knobs(graph, schema)
+        by = {(k["nid"], k["field"]): k for k in knobs}
+        self.assertEqual(set(by), {("99", "seed"), ("98", "resolution"), ("70", "steps"), ("70", "cfg")})
+        self.assertEqual((by[("98", "resolution")]["kind"], by[("98", "resolution")]["label"]), ("enum", "画幅"))
+        self.assertEqual(by[("70", "steps")]["max"], 10000)
+        self.assertEqual(by[("99", "seed")]["current"], -1)
+        # 没有 schema 时仍能认出种子，只是少画幅/步数控件
+        only_seed = [k for k in comfy.knobs(graph, {}) if k["kind"] == "seed"]
+        self.assertEqual([(k["nid"], k["field"]) for k in only_seed], [("99", "seed")])
+
+    def test_compact_schema_keeps_enums_and_ranges(self):
+        c = comfy._compact({"input": {"required": {
+            "resolution": [["a", "b"], {"default": "a"}],
+            "steps": ["INT", {"default": 20, "min": 1, "max": 100}],
+            "cfg": ["FLOAT", {"default": 8.0}],
+            "on": ["BOOLEAN", {}],
+            "model": ["MODEL", {}]}}})
+        self.assertEqual(c["resolution"], {"kind": "enum", "options": ["a", "b"]})
+        self.assertEqual(c["steps"], {"kind": "int", "default": 20, "min": 1, "max": 100})
+        self.assertEqual((c["cfg"]["kind"], c["on"]["kind"], c["model"]["kind"]), ("float", "bool", "other"))
+
+    def test_status_done_returns_image_urls(self):
+        hist = {"p1": {"outputs": {"85": {"images": [
+            {"filename": "a b.png", "subfolder": "sub", "type": "output"}]}},
+            "status": {"status_str": "success"}}}
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        fake.read.return_value = json.dumps(hist).encode("utf-8")
+        with mock.patch.object(comfy.urllib.request, "urlopen", return_value=fake):
+            st = comfy.status("http://h:1", "p1")
+        self.assertEqual(st["state"], "done")
+        self.assertEqual(st["images"][0]["filename"], "a b.png")
+        self.assertIn("/view?filename=a+b.png&subfolder=sub&type=output", st["images"][0]["url"])
+        self.assertTrue(st["images"][0]["url"].startswith("http://h:1/view?"))
+
+    def test_status_reports_execution_error(self):
+        hist = {"p2": {"outputs": {}, "status": {"status_str": "error", "messages": [
+            ["execution_error", {"exception_message": "CUDA out of memory"}]]}}}
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        fake.read.return_value = json.dumps(hist).encode("utf-8")
+        with mock.patch.object(comfy.urllib.request, "urlopen", return_value=fake):
+            st = comfy.status("http://h:1", "p2")
+        self.assertEqual(st["state"], "error")
+        self.assertIn("CUDA out of memory", st["error"])
+
+    def test_build_prompt_without_literal_node_needs_manual_choice(self):
+        graph = {"3": {"class_type": "Foo", "inputs": {"text": ["1", 0]}}}
+        wid = comfy.add_workflow(self.db, json.dumps(graph), name="wf")
+        with self.assertRaises(ValueError):
+            comfy.build_prompt(self.db, wid, "正文")
+
+    def test_missing_nodes_reports_only_unknown_types(self):
+        with mock.patch.object(comfy, "known_types", return_value=({"CLIPTextEncode", "KSampler"}, "")):
+            missing, err = comfy.missing_nodes("http://x", self.GRAPH)
+        self.assertEqual((err, missing), ("", ["CheckpointLoaderSimple", "Seed (rgthree)"]))
+
+    def test_pick_prompt_node_follows_positive_wiring(self):
+        graph = {
+            "67": {"class_type": "CLIPTextEncode", "inputs": {"text": "负面"}},
+            "68": {"class_type": "CLIPTextEncode", "inputs": {"text": "正面"}},
+            "70": {"class_type": "KSampler", "inputs": {
+                "positive": ["68", 0], "negative": ["74", 0], "steps": 8}},
+            "74": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["67", 0]}},
+        }
+        self.assertEqual(comfy.pick_prompt_node(graph), "68")
+
+    def test_knobs_include_lora_strength(self):
+        graph = dict(self.GRAPH)
+        graph["77"] = {"class_type": "LoraLoaderModelOnly",
+                       "inputs": {"lora_name": "x.safetensors", "strength_model": 0.6, "model": ["65", 0]}}
+        schema = {"LoraLoaderModelOnly": {"strength_model": {
+            "kind": "float", "default": 1.0, "min": -100.0, "max": 100.0}}}
+        lora = [k for k in comfy.knobs(graph, schema) if k["label"] == "LoRA权重"]
+        self.assertEqual(len(lora), 1)
+        self.assertEqual((lora[0]["nid"], lora[0]["field"], lora[0]["current"]),
+                         ("77", "strength_model", 0.6))
+        self.assertEqual((lora[0]["title"], lora[0]["min"], lora[0]["max"]),
+                         ("LoraLoaderModelOnly", -100.0, 100.0))
+        self.assertEqual([k for k in comfy.knobs(graph, {}) if k["label"] == "LoRA权重"], [])
+
+    def test_jobs_roundtrip_dedup_cap_and_clear(self):
+        for i in range(25):
+            comfy.remember_job({"prompt_id": f"p{i}", "workflow": "wf", "seed": i})
+        rows = comfy.list_jobs()
+        self.assertEqual(len(rows), 20)
+        self.assertEqual((rows[0]["prompt_id"], rows[-1]["prompt_id"]), ("p24", "p5"))
+        self.assertTrue(all("ts" in r for r in rows))
+        comfy.remember_job({"prompt_id": "p10", "workflow": "wf", "seed": 10})
+        rows = comfy.list_jobs()
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(rows[0]["prompt_id"], "p10")
+        self.assertEqual(sum(1 for r in rows if r["prompt_id"] == "p10"), 1)
+        comfy.clear_jobs()
+        self.assertEqual(comfy.list_jobs(), [])
+
+    def test_ping_reports_online_and_version(self):
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        fake.read.return_value = json.dumps({"system": {"comfyui_version": "0.3.40"}}).encode("utf-8")
+        with mock.patch.object(comfy.urllib.request, "urlopen", return_value=fake) as opened:
+            r = comfy.ping("http://h:8188/")
+        self.assertEqual((r["online"], r["version"]), (True, "0.3.40"))
+        self.assertIn("ms", r)
+        self.assertTrue(str(opened.call_args[0][0]).endswith("/system_stats"))
+        with mock.patch.object(comfy.urllib.request, "urlopen", side_effect=OSError("refused")):
+            r = comfy.ping("http://h:8188")
+        self.assertFalse(r["online"])
+        self.assertIn("refused", r["error"])
 
 
 if __name__ == "__main__":

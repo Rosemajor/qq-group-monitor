@@ -1,7 +1,7 @@
 """QQ 消息台后端：静态页 + 只读数据接口 + 配置读写。
 
 界面完全复用 CipherTalk 的语言：ct-kit.css 是从宿主 pluginUiKit.ts 原样抽出的 .ct-* 组件库，
-app.css 的令牌值取自 HeroUI 默认主题与宿主 main.css。默认端口固定 127.0.0.1:8817。
+app.css 的令牌值取自 HeroUI 默认主题与宿主 main.css。默认端口固定 127.0.0.1:8833。
 
 用法：PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe src/panel.py
 """
@@ -27,11 +27,15 @@ DB = os.path.join(WORK, "qqchat.sqlite")
 CFG = os.path.join(WORK, "config.json")
 STATUS = os.path.join(WORK, "monitor_status.json")
 FUNNEL_TOTALS_FILE = os.path.join(WORK, "funnel_totals.json")
+ACCESS_LOG = os.path.join(WORK, "panel_access.log")
 FUNNEL_TOTALS_TTL = 6 * 3600
 FUNNEL_TOTALS_STALE = 24 * 3600
 PORT = int(os.environ.get("QQ_PANEL_PORT", "8817"))
+PORT_FILE = os.path.join(WORK, "panel_port.txt")
+PORT_TRIES = 10
 DAYS = {"1": 1, "3": 3, "7": 7, "30": 30, "9999": 9999}
 
+import comfy  # noqa: E402
 import media_cache  # noqa: E402
 import msg_media  # noqa: E402
 import qq_paths  # noqa: E402
@@ -391,7 +395,6 @@ def q_logs(qs=None):
 
 _FUNNEL_TOTALS = {"ts": 0.0, "groups": (), "total_all": 0, "total_watch": 0, "loading": False}
 _FUNNEL_TOTALS_LOCK = threading.Lock()
-_FUNNEL_TOTALS_REFRESHING = False
 
 
 def _read_funnel_cache(groups, now):
@@ -410,32 +413,12 @@ def _read_funnel_cache(groups, now):
         return None
 
 
-def _refresh_funnel_totals(groups):
-    global _FUNNEL_TOTALS, _FUNNEL_TOTALS_REFRESHING
-    payload = None
-    try:
-        db = ro_db()
-        try:
-            marks = ",".join("?" for _ in groups)
-            payload = {"ts": time.time(), "groups": list(groups),
-                       "total_all": db.execute("select count(*) from msg").fetchone()[0],
-                       "total_watch": db.execute(
-                           f"select count(*) from msg where code in ({marks})", groups).fetchone()[0],
-                       "loading": False}
-        finally:
-            db.close()
-        atomic_json(FUNNEL_TOTALS_FILE, payload)
-    except Exception as exc:
-        print(f"后台更新消息总数失败：{type(exc).__name__} {exc}", flush=True)
-    finally:
-        with _FUNNEL_TOTALS_LOCK:
-            _FUNNEL_TOTALS_REFRESHING = False
-            if payload:
-                _FUNNEL_TOTALS.update(payload)
-
-
 def funnel_totals(db, groups):
-    global _FUNNEL_TOTALS, _FUNNEL_TOTALS_REFRESHING
+    """只读缓存：消息总数要全表扫（1.5G 库实测 65 秒），放进面板进程会把同期所有接口拖到超时。
+
+    刷新由常驻监控负责（`poll_once.refresh_funnel_totals`），这里只取结果。
+    """
+    global _FUNNEL_TOTALS
     groups = tuple(groups)
     now = time.time()
     with _FUNNEL_TOTALS_LOCK:
@@ -444,17 +427,12 @@ def funnel_totals(db, groups):
         cached = _read_funnel_cache(groups, now)
         if cached:
             _FUNNEL_TOTALS.update(cached)
-            if not cached["loading"]:
-                return dict(_FUNNEL_TOTALS)
-        elif _FUNNEL_TOTALS["groups"] == groups:
-            cached = dict(_FUNNEL_TOTALS)
-            cached["loading"] = True
-        else:
-            cached = {"ts": 0.0, "groups": groups, "total_all": 0, "total_watch": 0, "loading": True}
-        if not _FUNNEL_TOTALS_REFRESHING:
-            _FUNNEL_TOTALS_REFRESHING = True
-            threading.Thread(target=_refresh_funnel_totals, args=(groups,), daemon=True).start()
-        return cached
+            return dict(_FUNNEL_TOTALS)
+        if _FUNNEL_TOTALS["groups"] == groups:
+            stale = dict(_FUNNEL_TOTALS)
+            stale["loading"] = True
+            return stale
+        return {"ts": 0.0, "groups": groups, "total_all": 0, "total_watch": 0, "loading": True}
 
 
 def q_funnel():
@@ -666,6 +644,14 @@ def save_cfg(payload):
             return {"ok": False, "error": "通知配置格式不正确"}
         notice["enabled"] = bool(notice["enabled"])
         merged["notifications"] = notice
+    if "comfy_server" in payload:
+        raw = payload["comfy_server"]
+        if not isinstance(raw, str):
+            return {"ok": False, "error": "comfy_server 必须是字符串"}
+        url = raw.strip().rstrip("/")
+        if url and not re.match(r"^https?://[^\s/]+", url):
+            return {"ok": False, "error": "comfy_server 要填 http:// 或 https:// 开头的地址，例如 http://127.0.0.1:8188"}
+        merged["comfy_server"] = url
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if os.path.exists(CFG):
         with open(CFG, "rb") as f:
@@ -1610,11 +1596,61 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
 
 
+CSS_LINK = re.compile(r'<link rel="stylesheet" href="/([^"?]+)[^>]*>\n?')
+
+
+def inline_css(html):
+    """样式直接内联进文档：这台机器上浏览器取 app.css / ct-kit.css 会被反复重置，
+    而文档本身每次都成功，砍掉这两条连接页面就不会再出现「有数据但没样式」。"""
+    def repl(match):
+        name = match.group(1)
+        try:
+            with open(os.path.join(WEB, name), encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            return match.group(0)
+        if "</style" in text:
+            return match.group(0)
+        return f'<style>\n{text}\n</style>\n'
+    return CSS_LINK.sub(repl, html)
+
+
+def comfy_server():
+    try:
+        return (load_cfg().get("comfy_server") or comfy.DEFAULT_SERVER).strip()
+    except Exception:
+        return comfy.DEFAULT_SERVER
+
+
+def q_comfy(qs=None):
+    db = ro_db()
+    try:
+        return {"server": comfy_server(), "workflows": comfy.list_workflows(db),
+                "jobs": comfy.list_jobs()}
+    finally:
+        db.close()
+
+
 class Handler(BaseHTTPRequestHandler):
+    # 保持 HTTP/1.0：改成 1.1 长连接后，大响应（app.js 139KB）写完后连接被半关，
+    # 浏览器报 ERR_CONNECTION_RESET，样式和脚本都加载不上。卡顿交给前端超时重试兜住。
+    protocol_version = "HTTP/1.0"
+
     def log_message(self, *args):
         pass
 
+    def _access(self, line):
+        """服务端自记访问日志：外部探测在这台机器上不可信，只能看服务端收到过什么。"""
+        try:
+            if os.path.exists(ACCESS_LOG) and os.path.getsize(ACCESS_LOG) > 2 << 20:
+                os.replace(ACCESS_LOG, ACCESS_LOG + ".1")
+            with open(ACCESS_LOG, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')} pid{os.getpid() % 10000} {line}\n")
+        except OSError:
+            pass
+
     def _send(self, body, ctype, code=200):
+        self._access(f"<- {code} {len(body)}B {self.path}")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1643,7 +1679,13 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith(WEB) or not os.path.isfile(path):
             return self._send(b"not found", "text/plain; charset=utf-8", 404)
         with open(path, "rb") as f:
-            self._send(f.read(), MIME.get(os.path.splitext(path)[1], "application/octet-stream"))
+            body = f.read()
+        if name == "index.html":
+            # 浏览器会复用缓存里的旧 app.js，改了就白改；用资源 mtime 当版本戳强制取新
+            stamp = "".join(str(int(os.stat(os.path.join(WEB, a)).st_mtime))
+                            for a in ("app.js", "app.css", "ct-kit.css"))
+            body = inline_css(body.decode("utf-8")).replace("__V__", stamp).encode("utf-8")
+        return self._send(body, MIME.get(os.path.splitext(path)[1], "application/octet-stream"))
 
     def _plugin_static(self, pid, rel):
         man = next((p for p in load_plugins() if p["id"] == pid), None)
@@ -1660,6 +1702,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         qs = parse_qs(url.query)
+        self._access(f"-> GET {self.path}")
         if url.path.startswith("/plugin/"):
             parts = url.path[len("/plugin/"):].split("/", 1)
             return self._plugin_static(parts[0], parts[1] if len(parts) > 1 else "")
@@ -1736,7 +1779,8 @@ class Handler(BaseHTTPRequestHandler):
                "skills": lambda qs: SKILLS, "disk": lambda qs: q_disk(),
                "cache": lambda qs: q_cache(), "plugins": lambda qs: load_plugins(), "media": q_media,
                "qq_dir": lambda qs: qq_paths.status(),
-               "providers": lambda qs: mask_providers(), "dir": q_dir}
+               "providers": lambda qs: mask_providers(), "dir": q_dir,
+               "comfy": q_comfy}
         key = url.path.strip("/")
         if key.startswith("api/") and key[4:] in api:
             fn = api[key[4:]]
@@ -1782,6 +1826,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         try:
             for line in agent_stream_tools(payload.get("history") or [],
@@ -1822,6 +1868,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        self._access(f"-> POST {self.path}")
         n = int(self.headers.get("Content-Length") or 0)
         if path == "/api/upload":
             return self._upload(n)
@@ -1889,6 +1936,81 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
         if path == "/api/providers/models":
             return self._json(provider_models(str((payload or {}).get("id"))))
+        if path.startswith("/api/comfy/"):
+            action = path[len("/api/comfy/"):]
+            server = comfy_server()
+            if action == "ping":
+                return self._json({"ok": True, **comfy.ping(server)})
+            if action == "jobs_clear":
+                comfy.clear_jobs()
+                return self._json({"ok": True, "jobs": []})
+            conn = sqlite3.connect(DB, timeout=30)
+            try:
+                if action == "add":
+                    source = str(payload.get("path") or "").strip()
+                    raw = str(payload.get("json") or "").strip()
+                    if not source and raw:
+                        source = raw
+                    wid = comfy.add_workflow(conn, source, str(payload.get("name") or ""),
+                                             str(payload.get("prompt_node") or ""))
+                    return self._json({"ok": True, "id": wid, "workflows": comfy.list_workflows(conn)})
+                if action == "del":
+                    return self._json({"ok": comfy.remove_workflow(conn, int(payload.get("id") or 0)),
+                                       "workflows": comfy.list_workflows(conn)})
+                if action == "node":
+                    conn.execute("update comfy_wf set prompt_node=? where id=?",
+                                 (str(payload.get("prompt_node") or ""), int(payload.get("id") or 0)))
+                    conn.commit()
+                    return self._json({"ok": True, "workflows": comfy.list_workflows(conn)})
+                if action == "check":
+                    graph, _name, _node, _seed = comfy.build_prompt(conn, int(payload.get("id") or 0), "")
+                    missing, err = comfy.missing_nodes(server, graph)
+                    return self._json({"ok": not err, "server": server, "missing": missing or [],
+                                       "error": err, "nodes": len(graph)})
+                if action == "status":
+                    return self._json({"ok": True, **comfy.status(server, str(payload.get("prompt_id") or ""))})
+                if action == "send":
+                    text = str(payload.get("text") or "").strip()
+                    if not text:
+                        return self._json({"ok": False, "error": "没有可发送的文本"}, 400)
+                    seed = payload.get("seed")
+                    seed = str(seed).strip() if seed is not None else ""
+                    graph, name, node, seed_used = comfy.build_prompt(
+                        conn, int(payload.get("id") or 0), text,
+                        payload.get("overrides"), int(seed) if seed.lstrip("-").isdigit() else None)
+                    reply = comfy.send(server, graph)
+                    job = comfy.remember_job({"prompt_id": reply.get("prompt_id"), "server": server,
+                                              "workflow": name, "wf_id": int(payload.get("id") or 0),
+                                              "seed": seed_used, "text": text[:80]})
+                    return self._json({"ok": True, "prompt_id": reply.get("prompt_id"),
+                                       "workflow": name, "node": node, "number": reply.get("number"),
+                                       "seed": seed_used, "job": job,
+                                       "node_errors": reply.get("node_errors") or {}})
+                return self._json({"ok": False, "error": f"未知的 ComfyUI 操作 {action}"}, 404)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+            finally:
+                conn.close()
+        if path == "/api/media/fetch":
+            if not isinstance(payload, dict):
+                return self._json({"ok": False, "reason": "bad_request", "error": "必须是对象"}, 400)
+            try:
+                rowid = int(payload.get("rowid") or 0)
+                idx = int(payload.get("idx") or 0)
+            except (TypeError, ValueError):
+                rowid = idx = 0
+            if rowid <= 0 or idx < 0:
+                return self._json({"ok": False, "reason": "bad_request",
+                                   "error": "需要 rowid 与 idx"}, 400)
+            conn = sqlite3.connect(DB, timeout=30)
+            try:
+                result = msg_media.fetch_original(conn, rowid, idx)
+            except Exception as exc:
+                result = {"ok": False, "reason": "error",
+                          "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                conn.close()
+            return self._json(result)
         if path == "/api/media/resolve":
             conn = sqlite3.connect(DB, timeout=30)
             try:
@@ -1950,6 +2072,19 @@ class PanelHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def _self_check(port, tries=4):
+    """自己请求自己一次：本机有端口会 bind 成功却永远不 accept，光看端口通不通没用。"""
+    for _ in range(tries):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
 def main():
     for path in (os.path.join(WEB, "index.html"), os.path.join(WEB, "app.js"),
                  os.path.join(WEB, "app.css"), os.path.join(WEB, "ct-kit.css")):
@@ -1966,13 +2101,42 @@ def main():
             voice_asr.ensure_schema(conn)
         finally:
             conn.close()
+    global PORT
+    port = PORT
     try:
-        server = PanelHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError as exc:
-        print(f"端口 {PORT} 已被占用，消息台已经在跑了：http://127.0.0.1:{PORT}/  （{exc}）")
-        return 0
-    print(f"QQ 消息台：http://127.0.0.1:{PORT}/  (Ctrl+C 关闭)")
-    server.serve_forever()
+        # 沿用上次的端口，否则每次换端口会让已打开的浏览器窗口指向失效地址
+        with open(PORT_FILE, encoding="utf-8") as handle:
+            last = int(handle.read().strip())
+        if last >= PORT:
+            port = last
+    except (OSError, ValueError):
+        pass
+    worker = None
+    for _ in range(PORT_TRIES):
+        try:
+            server = PanelHTTPServer(("127.0.0.1", port), Handler)
+        except OSError:
+            port += 1
+            continue
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        if _self_check(port):
+            break
+        server.shutdown()
+        server.server_close()
+        port += 1
+    else:
+        print(f"连续 {PORT_TRIES} 个端口都无法接收连接，先重启电脑或换一个端口段")
+        return 1
+    PORT = port
+    try:
+        with open(PORT_FILE, "w", encoding="utf-8") as handle:
+            handle.write(str(port))
+    except OSError:
+        pass
+    print(f"QQ 消息台：http://127.0.0.1:{port}/  (Ctrl+C 关闭)", flush=True)
+    while worker.is_alive():
+        worker.join(1)
     return 0
 
 

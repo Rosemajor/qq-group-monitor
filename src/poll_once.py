@@ -127,8 +127,42 @@ def _mappings_by_ids(plain, rowids):
     return mappings
 
 
+FUNNEL_TOTALS_FILE = os.path.join(os.path.dirname(OUT), "funnel_totals.json")
+FUNNEL_TOTALS_TTL = 6 * 3600
+
+
+def refresh_funnel_totals(force=False):
+    """消息总数要全表扫（1.5G 库实测 65 秒），只在这里跑，别放进面板进程拖死接口。"""
+    try:
+        with open(FUNNEL_TOTALS_FILE, encoding="utf-8") as handle:
+            old = json.load(handle)
+        if not force and time.time() - float(old.get("ts") or 0) < FUNNEL_TOTALS_TTL:
+            return False
+    except (OSError, ValueError, TypeError):
+        pass
+    cfg = json.load(open(os.path.join(os.path.dirname(OUT), "config.json"), encoding="utf-8"))
+    groups = [int(g) for g in cfg.get("groups", []) if str(g).isdigit()]
+    if not groups:
+        return False
+    db = sqlite3.connect(f"file:{OUT.replace(os.sep, '/')}?mode=ro", uri=True)
+    try:
+        marks = ",".join("?" for _ in groups)
+        payload = {"ts": time.time(), "groups": groups,
+                   "total_all": db.execute("select count(*) from msg").fetchone()[0],
+                   "total_watch": db.execute(
+                       f"select count(*) from msg where code in ({marks})", groups).fetchone()[0],
+                   "loading": False}
+    finally:
+        db.close()
+    tmp = FUNNEL_TOTALS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+    os.replace(tmp, FUNNEL_TOTALS_FILE)
+    return True
+
+
 def poll(verbose=True, groups=None):
-    plain = sqlite3.connect(OUT)
+    plain = sqlite3.connect(OUT, timeout=30)
     msg_media.ensure_schema(plain)
     plain.execute("create table if not exists sync_state(key text primary key, value integer)")
     state = plain.execute("select value from sync_state where key='fts_rowid'").fetchone()
@@ -153,6 +187,8 @@ def poll(verbose=True, groups=None):
         pending_stats = msg_media.resolve_pending(plain, limit=200, days=2)
         backlog_stats = msg_media.resolve_backlog(plain)
         msg_media.relink_media(plain)
+        history_stats = msg_media.sync_raw_history(plain, groups or [], per_group=3000,
+                                                   budget=3.0, history=False)
         pending_stats = {"pending": pending_stats["pending"] + backlog_stats["pending"],
                          "resolved": pending_stats["resolved"] + backlog_stats["resolved"]}
     except Exception as exc:
@@ -160,6 +196,7 @@ def poll(verbose=True, groups=None):
         raw_stats = {"scanned": 0, "inserted": 0, "rowids": [], "snapshot_secs": 0.0,
                      "error": f"{type(exc).__name__}: {exc}"}
         pending_stats = {"pending": 0, "resolved": 0}
+        history_stats = {"scanned": 0, "inserted": 0, "media": 0, "resolved": 0, "groups": 0}
     rowids = list(dict.fromkeys(mapping_ids + media_stats.get("rowids", [])
                                 + raw_stats.get("rowids", [])))
     rows = _rows_by_ids(plain, rowids)
@@ -168,13 +205,14 @@ def poll(verbose=True, groups=None):
     if verbose:
         print(f"  FTS 快照 {fts_snap.get('secs', 0):.1f}s / 搬运 {t1-t0:.1f}s / 媒体 {t2-t1:.1f}s"
               f"（新增 {len(rows)} 行，跳过 {skipped}，去重 {deduped}，"
-              f"原始补入 {raw_stats.get('inserted', 0)}）", flush=True)
+              f"原始补入 {raw_stats.get('inserted', 0)}，"
+              f"回补媒体消息 {history_stats.get('inserted', 0)}）", flush=True)
     return rows, {"copy": round(fts_snap.get("secs", 0.0) + media_stats.get("snapshot_secs", 0.0)
                                 + raw_stats.get("snapshot_secs", 0.0), 1),
                   "move": round((t1 - t0) + (t2 - t1), 1), "moved": len(rows),
                   "skipped": skipped, "deduped": deduped,
                   "collector": "fts-wal+media-index+raw-wal", "media": media_stats,
-                  "raw": raw_stats}
+                  "raw": raw_stats, "history": history_stats}
 
 
 def main():

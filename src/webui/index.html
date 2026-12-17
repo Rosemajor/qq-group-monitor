@@ -6,8 +6,18 @@
 <title>QQ 消息台</title>
 <link rel="icon" type="image/png" href="/app-icon.png" sizes="128x128">
 <link rel="icon" type="image/svg+xml" href="/app-icon.svg" sizes="any">
-<link rel="stylesheet" href="/ct-kit.css">
-<link rel="stylesheet" href="/app.css">
+<script>
+/* 本机回环会随机把某条连接重置掉；样式或脚本挂了就换查询串重取，最多 3 次 */
+function assetRetry(el, url, isScript, n) {
+  if (n > 3) return;
+  var next = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'retry=' + n;
+  el.onerror = null;
+  if (isScript) { el.src = next; } else { el.href = next; }
+  el.onerror = function () { assetRetry(el, next, isScript, n + 1); };
+}
+</script>
+<link rel="stylesheet" href="/ct-kit.css?v=__V__" onerror="assetRetry(this,'/ct-kit.css?v=__V__',false,1)">
+<link rel="stylesheet" href="/app.css?v=__V__" onerror="assetRetry(this,'/app.css?v=__V__',false,1)">
 </head>
 <body>
 <div class="app-container app-container--sidebar">
@@ -176,6 +186,6 @@
   </div>
 </dialog>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=__V__" onerror="assetRetry(this,'/app.js?v=__V__',true,1)"></script>
 </body>
 </html>

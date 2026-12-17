@@ -11,8 +11,11 @@ import sqlite3
 import sqlcipher3
 import struct
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import rules
 import qq_paths
@@ -1253,6 +1256,197 @@ def sync_raw_messages(conn, groups, per_group=120, days=14, scan_history=True, b
             "snapshot_secs": snapshot_secs}
 
 
+MEDIA_KINDS = ("image", "video", "audio", "file", "voice", "voice_text")
+RAW_SEQ_NEW = (1 << 62)
+RAW_NEW_LOOKBACK = 2000
+
+
+def _raw_seq_rows(raw, code, mark, limit, forward=False):
+    """按群内序号取一段原始消息；整块读不出就逐条取，坏页只丢单条。"""
+    columns = '"40001","40050","40010","40012","40020","40800","40003"'
+    op = ">" if forward else "<"
+    order = "asc" if forward else "desc"
+    tail = (f'from group_msg_table where "40027"=? and "40003"{op}? '
+            f'order by "40003" {order} limit ?')
+    try:
+        return raw.execute(f"select {columns} {tail}", (code, mark, limit)).fetchall()
+    except RAW_DB_ERRORS:
+        pass
+    try:
+        ids = [r[0] for r in raw.execute(f'select "40001" {tail}', (code, mark, limit)).fetchall()]
+    except RAW_DB_ERRORS:
+        return None
+    rows = []
+    for mid in ids:
+        try:
+            row = raw.execute(f'select {columns} from group_msg_table where "40001"=?', (mid,)).fetchone()
+        except RAW_DB_ERRORS:
+            continue
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _raw_group_tip(raw, code):
+    """正向游标第一次起步就落在群内最新序号上，只追之后的新消息，历史交给反向游标。"""
+    try:
+        row = raw.execute('select max("40003") from group_msg_table where "40027"=?', (code,)).fetchone()
+    except RAW_DB_ERRORS:
+        return 0
+    return row[0] or 0
+
+
+def _ingest_raw_rows(conn, code, rows, raw, budget):
+    """把一段原始消息里带媒体的补进 msg，再走一遍媒体关联。
+
+    budget 前 60% 给读取入库、后 40% 给媒体关联，两头都封顶，免得单轮拖到几十秒。
+    """
+    started = time.time()
+    read_stop = started + budget * 0.6
+    sync_stop = started + budget
+    mappings = []
+    seq_by_rowid = {}
+    lo = hi = None
+    inserted = 0
+    mids = [row[0] for row in rows]
+    known = {}
+    for start in range(0, len(mids), 400):
+        chunk = mids[start:start + 400]
+        marks = ",".join("?" * len(chunk))
+        known.update({srcid: rowid for rowid, srcid in conn.execute(
+            f"select rowid,srcid from msg where srcid in ({marks})", chunk)})
+    for mid, ts, kind, sub, uid, blob, seq in rows:
+        if lo is not None and time.time() >= read_stop:
+            break
+        lo = seq if lo is None else min(lo, seq)
+        hi = seq if hi is None else max(hi, seq)
+        try:
+            items = parse_elements(blob)
+        except (ValueError, IndexError):
+            continue
+        if not any(item["kind"] in MEDIA_KINDS for item in items):
+            continue
+        text = message_text(blob)
+        if not MARKERS.search(text):
+            continue
+        found = known.get(mid)
+        if found is not None:
+            rowid = found
+        else:
+            plain = MARKERS.sub("", text).strip()
+            twin = None
+            if plain:
+                twin = conn.execute("""select rowid from msg where code=? and ts=? and uid=?
+                    and srcid is null and trim(coalesce(text,''))=? limit 1""",
+                    (code, ts, uid or "", plain)).fetchone()
+            if twin:
+                rowid = twin[0]
+                conn.execute("update msg set srcid=? where rowid=?", (mid, rowid))
+            else:
+                rowid = mid
+                if conn.execute("select 1 from msg where rowid=?", (rowid,)).fetchone():
+                    rowid = -mid
+                conn.execute("""insert or replace into msg
+                    (rowid,code,ts,uid,sender,kind,sub,text,extra,srcid)
+                    values(?,?,?,?,'',?,?,?,'',?)""",
+                    (rowid, code, ts, uid or "", kind or 0, sub or 0, text, mid))
+                inserted += 1
+        mappings.append((rowid, mid, ts, text))
+        seq_by_rowid[rowid] = seq
+        if inserted and inserted % 500 == 0:
+            conn.commit()
+            time.sleep(0.05)
+    conn.commit()
+    result = _sync_mappings(conn, mappings, raw, sync_stop) if mappings else {
+        "media": 0, "resolved": 0, "processed": [], "deferred": False}
+    done = [seq_by_rowid[rowid] for rowid in result["processed"] if rowid in seq_by_rowid]
+    return {"inserted": inserted, "media": result["media"], "resolved": result["resolved"],
+            "deferred": result["deferred"], "lo": lo, "hi": hi,
+            "done_lo": min(done) if done else None, "done_hi": max(done) if done else None}
+
+
+def _walk_raw(conn, raw, code, source, forward, limit, budget, stats):
+    """读一段原始消息补进 msg，并把游标推到真正处理完的位置。"""
+    state = conn.execute("select seq from media_cursor where source=?", (source,)).fetchone()
+    if forward:
+        if state:
+            mark = state[0]
+        else:
+            tip = _raw_group_tip(raw, code)
+            # 反向游标已经覆盖它以下的区间，正向从「最新往前留一截」接上即可，
+            # 既立刻追到新消息，也补上回补开始后新增的那段
+            back = conn.execute("select seq from media_cursor where source=?",
+                                (f"raw_hist_{code}",)).fetchone()
+            floor = max(0, tip - RAW_NEW_LOOKBACK)
+            mark = max(back[0] if back and back[0] else 0, floor)
+            conn.execute("""insert into media_cursor(source,seq) values(?,?)
+                on conflict(source) do update set seq=excluded.seq""", (source, int(mark)))
+            conn.commit()
+    else:
+        mark = state[0] if state and state[0] else RAW_SEQ_NEW
+    rows = _raw_seq_rows(raw, code, mark, limit, forward)
+    if not rows:
+        return
+    got = _ingest_raw_rows(conn, code, rows, raw, budget)
+    stats["scanned"] += len(rows)
+    stats["inserted"] += got["inserted"]
+    stats["media"] += got["media"]
+    stats["resolved"] += got["resolved"]
+    if got["deferred"]:
+        seq = got["done_hi" if forward else "done_lo"]
+    else:
+        seq = got["hi" if forward else "lo"]
+    if seq is None:
+        return
+    conn.execute("""insert into media_cursor(source,seq) values(?,?)
+        on conflict(source) do update set seq=excluded.seq""", (source, int(seq)))
+    conn.commit()
+
+
+def sync_raw_history(conn, groups, per_group=4000, budget=8.0, history=True, refresh=True):
+    """QQ 的文本索引只收文本消息，图片/视频/语音消息只能从原始库补进消息流。
+
+    每轮所有群先正向追新（通常没有新行，很便宜）；history=True 时把剩余预算给一个群往回补历史，
+    群之间按 raw_turn 轮转，免得大群饿死小群。轮询里只追新（history=False），历史回补交给
+    `src/backfill_history.py`，否则采集会被拖到一分多钟一轮。
+    refresh=False 表示不维护原始库快照（交给常驻监控），避免两个进程抢着替换快照文件。
+    """
+    from snapshot import open_enc
+
+    ensure_schema(conn)
+    groups = [int(g) for g in groups if str(g).isdigit()]
+    stats = {"scanned": 0, "inserted": 0, "media": 0, "resolved": 0, "groups": 0}
+    if not groups:
+        return stats
+    if refresh and not sync_raw_snapshot() and not os.path.exists(RAW_DB):
+        return stats
+    if not os.path.exists(RAW_DB):
+        return stats
+    row = conn.execute("select seq from media_cursor where source='raw_turn'").fetchone()
+    turn = (row[0] if row else 0) % len(groups)
+    raw = open_enc(RAW_DB, readonly=True)
+    raw.execute("pragma query_only=on")
+    started = time.time()
+    try:
+        new_budget = max(1.5, budget * (0.6 if history else 1.0))
+        for code in groups[turn:] + groups[:turn]:
+            if time.time() - started >= new_budget:
+                break
+            # 每群至少给 1.5 秒，否则读取就把预算吃光，媒体关联一轮也做不完
+            _walk_raw(conn, raw, code, f"raw_new_{code}", True, per_group, 1.5, stats)
+        left = budget - (time.time() - started)
+        if history and left > 0.5:
+            stats["groups"] += 1
+            _walk_raw(conn, raw, groups[turn], f"raw_hist_{groups[turn]}", False,
+                      per_group, left, stats)
+    finally:
+        raw.close()
+    conn.execute("""insert into media_cursor(source,seq) values('raw_turn',?)
+        on conflict(source) do update set seq=excluded.seq""", (turn + 1,))
+    conn.commit()
+    return stats
+
+
 def sync_from_raw(conn, mappings):
     from snapshot import open_enc
 
@@ -1384,11 +1578,312 @@ def attach_to_rows(conn, rows):
     for r in conn.execute(f"""select rowid,idx,kind,name,bytes,width,height,hash
             from msg_media where rowid in ({marks}) order by rowid,idx""", ids):
         found.setdefault(str(r[0]), []).append({
-            "kind": r[2], "name": r[3], "bytes": r[4], "width": r[5],
+            "idx": r[1], "kind": r[2], "name": r[3], "bytes": r[4], "width": r[5],
             "height": r[6], "hash": r[7],
         })
     for row in rows:
         row["media"] = found.get(str(row["rowid"]), [])
+
+
+GCHATPIC_URL = "https://gchat.qpic.cn/gchatpic_new/0/0-0-{md5}/0"
+
+
+def _no_proxy_get(url, timeout=12, limit=40 * 1024 * 1024):
+    """直连：本机系统代理是 fake-IP 模式，走它会劫持回环和直连请求。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Accept": "image/*,*/*;q=0.8"})
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read(limit), (resp.headers.get("Content-Type") or "").lower()
+
+
+def _media_file_ok(conn, hash_value):
+    row = conn.execute("select ext, path from media where hash=?", (hash_value,)).fetchone()
+    return bool(row) and os.path.isfile(media_file_path(hash_value, row[0], row[1] or ""))
+
+
+NT_ORIGIN_HOST = "multimedia.nt.qq.com.cn"
+RKEY_RE = re.compile(rb"rkey=([A-Za-z0-9_\-%]{30,600})")
+RKEY_REUSE_SECS = 3600
+_RKEY_LOCK = threading.Lock()
+_RKEY_STATE = {"rkey": "", "ts": 0.0}
+
+
+def _nt_url_from_blob(blob, md5):
+    """从消息元素里找目标图片的 NT 原始下载地址（spec=0）。"""
+    for values in _collect_segments(blob):
+        if KINDS.get(_num(values.get(45002))) != "image":
+            continue
+        raw_md5 = values.get(45406)
+        if not (isinstance(raw_md5, bytes) and len(raw_md5) == 16 and raw_md5.hex() == md5):
+            continue
+        path = _text(values.get(45804)).strip()
+        if not path.startswith("/download?") or "spec=0" not in path:
+            continue
+        host = _text(values.get(45816)).strip()
+        if not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host or ""):
+            host = NT_ORIGIN_HOST
+        return host, path
+    return None
+
+
+def _nt_original_info(conn, rowid, md5):
+    row = conn.execute("select srcid from msg where rowid=?", (int(rowid),)).fetchone()
+    if not row or not row[0] or not os.path.exists(RAW_DB):
+        return None
+    from snapshot import open_enc
+
+    try:
+        raw = open_enc(RAW_DB, readonly=True)
+    except RAW_DB_ERRORS:
+        return None
+    try:
+        raw.execute("pragma query_only=on")
+        try:
+            found = raw.execute('select "40800" from group_msg_table where "40001"=?',
+                                (row[0],)).fetchone()
+        except RAW_DB_ERRORS:
+            found = None
+    finally:
+        raw.close()
+    if not found or not found[0]:
+        return None
+    return _nt_url_from_blob(found[0], md5)
+
+
+def _qq_main_pids():
+    try:
+        import psutil
+    except ImportError:
+        return []
+    pids = []
+    for proc in psutil.process_iter(["name", "pid", "cmdline", "memory_info"]):
+        try:
+            if (proc.info["name"] or "").lower() != "qq.exe":
+                continue
+            if any("--type=" in arg for arg in (proc.info["cmdline"] or [])):
+                continue
+            mem = proc.info.get("memory_info")
+            if mem is not None and mem.rss >= 100 << 20:
+                pids.append(proc.info["pid"])
+        except psutil.Error:
+            continue
+    return pids
+
+
+def _scan_qq_rkeys():
+    """只读扫描 QQ 主进程私有可写内存，提取 rkey 会话凭证候选（不注入、不写目标进程）。"""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return []
+    pids = _qq_main_pids()
+    if not pids:
+        return []
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_VM_READ = 0x0010
+    PROCESS_QUERY_INFORMATION = 0x0400
+    MEM_COMMIT = 0x1000
+    MEM_PRIVATE = 0x20000
+    PAGE_GUARD = 0x100
+    CHUNK = 8 << 20
+
+    class MBI(ctypes.Structure):
+        _fields_ = [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", wintypes.DWORD),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", wintypes.DWORD),
+            ("Protect", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+        ]
+
+    found = {}
+    buf = ctypes.create_string_buffer(CHUNK)
+    read = ctypes.c_size_t(0)
+    for pid in pids:
+        handle = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            addr = 0
+            mbi = MBI()
+            while addr < 0x7FFFFFFF0000:
+                if not kernel32.VirtualQueryEx(handle, ctypes.c_void_p(addr), ctypes.byref(mbi),
+                                               ctypes.sizeof(mbi)):
+                    break
+                size = mbi.RegionSize
+                protect = mbi.Protect
+                if (mbi.State != MEM_COMMIT or mbi.Type != MEM_PRIVATE
+                        or (protect & 0xFF) not in (0x04, 0x08) or protect & PAGE_GUARD):
+                    addr += size
+                    continue
+                pos = 0
+                while pos < size:
+                    want = min(CHUNK, size - pos)
+                    if kernel32.ReadProcessMemory(handle, ctypes.c_void_p(addr + pos), buf, want,
+                                                  ctypes.byref(read)):
+                        data = buf.raw[: read.value]
+                        if b"rkey=" in data:
+                            for m in RKEY_RE.finditer(data):
+                                key = m.group(1).decode("ascii", "replace")
+                                found[key] = found.get(key, 0) + 1
+                    pos += want - 700 if want > 700 else want
+                addr += size
+        finally:
+            kernel32.CloseHandle(handle)
+    items = list(found.items())
+    # 类型 4（CAQS 前缀）是 appid 1407 原图下载用的那类；出现次数少的更可能是刚刷新的凭证
+    items.sort(key=lambda kv: (0 if kv[0].startswith("CAQS") else 1, kv[1]))
+    return [k for k, _ in items]
+
+
+def _rkey_get(url, timeout, limit):
+    try:
+        data, _ctype = _no_proxy_get(url, timeout=timeout, limit=limit)
+        return data
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return None
+
+
+def _rkey_download(conn, rowid, md5, size):
+    """带 rkey 下载 NT 原图。返回 (data, via)；data 为 None 时 via 说明失败原因。"""
+    info = _nt_original_info(conn, rowid, md5)
+    if not info:
+        return None, "no_url"
+    host, path = info
+    base = f"https://{host}{path}"
+    limit = max(40 * 1024 * 1024, int(size or 0) + 1024 * 1024)
+
+    def good(data):
+        if data is None:
+            return False
+        if size and len(data) != int(size):
+            return False
+        return hashlib.md5(data).hexdigest() == md5
+
+    with _RKEY_LOCK:
+        cached = _RKEY_STATE.get("rkey") or ""
+        if cached and time.time() - _RKEY_STATE.get("ts", 0.0) < RKEY_REUSE_SECS:
+            data = _rkey_get(f"{base}&rkey={cached}", 20, limit)
+            if good(data):
+                return data, "rkey"
+            _RKEY_STATE["rkey"] = ""
+        candidates = _scan_qq_rkeys()
+        if not candidates:
+            return None, "no_qq"
+        pool = ThreadPoolExecutor(max_workers=6)
+        try:
+            pending = {pool.submit(_rkey_get, f"{base}&rkey={key}", 15, limit): key
+                       for key in candidates}
+            for fut in as_completed(pending):
+                try:
+                    data = fut.result()
+                except Exception:
+                    continue
+                if good(data):
+                    _RKEY_STATE["rkey"] = pending[fut]
+                    _RKEY_STATE["ts"] = time.time()
+                    return data, "rkey"
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    return None, "rejected"
+
+
+def _rkey_fail_message(via):
+    if via == "no_url":
+        return ("消息里没有这张图的原始下载地址（可能 QQ 已清理这条消息）；"
+                "在 QQ 里打开这条消息点一下「查看原图」，再回来点占位图")
+    if via == "no_qq":
+        return ("没读到 QQ 的登录凭证：请确认 QQ 正在运行并已登录后再点一次；"
+                "也可以直接在 QQ 里打开这条消息点「查看原图」")
+    return ("QQ 图床没有放行这张图：登录凭证可能刚过期，"
+            "在 QQ 里点一下「查看原图」或稍后再点占位图")
+
+
+def fetch_original(conn, rowid, idx):
+    """用户点「图片未缓存」占位图时：先重查本地缓存，再对这张图试一次 QQ 图床匿名直链，
+    匿名直链被拒的新式（NT）图片再带 QQ 登录会话的 rkey 试一次。
+
+    自动回补仍是纯本地；只有用户手动点某一张图，才会为这一张发网络请求。
+    """
+    ensure_schema(conn)
+    row = conn.execute("""select mm.kind, mm.name, mm.md5, mm.bytes, mm.hash, coalesce(m.ts, 0)
+        from msg_media mm left join msg m on m.rowid = mm.rowid
+        where mm.rowid = ? and mm.idx = ?""", (int(rowid), int(idx))).fetchone()
+    if not row:
+        return {"ok": False, "reason": "not_found", "error": "没有这条图片记录，刷新消息流后再试"}
+    kind, name, md5, size, existing, ts = row
+    if existing and _media_file_ok(conn, existing):
+        return {"ok": True, "hash": existing, "source": "cached"}
+    if kind != "image":
+        return {"ok": False, "reason": "unsupported", "error": "只有图片支持下载原图"}
+    md5 = (md5 or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", md5):
+        return {"ok": False, "reason": "no_md5", "error": "这张图没有 MD5 指纹，定位不到原图"}
+    ts = ts or int(time.time())
+    h = resolve_image(conn, md5, name, ts, size=size or 0)
+    if h and _media_file_ok(conn, h):
+        conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null",
+                     (h, md5))
+        conn.commit()
+        return {"ok": True, "hash": h, "source": "local"}
+    # QQ 刚在客户端里点开过的话文件刚落盘：补扫最近一个月索引再找一遍
+    try:
+        index_pic_tree(conn, months_back=1, budget=0.8)
+    except OSError:
+        pass
+    h = resolve_image(conn, md5, name, ts, size=size or 0)
+    if h and _media_file_ok(conn, h):
+        conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null",
+                     (h, md5))
+        conn.commit()
+        return {"ok": True, "hash": h, "source": "local"}
+    try:
+        data, _ctype = _no_proxy_get(GCHATPIC_URL.format(md5=md5.upper()))
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 403, 404):
+            return {"ok": False, "reason": "http_error", "error": f"QQ 图床返回 HTTP {exc.code}"}
+        data, via = _rkey_download(conn, rowid, md5, size)
+        if data is None:
+            return {"ok": False, "reason": "rkey_required", "error": _rkey_fail_message(via)}
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        return {"ok": False, "reason": "network", "error": f"连不上 QQ 图床：{exc}"}
+    if size and len(data) != int(size):
+        return {"ok": False, "reason": "mismatch",
+                "error": f"下载到的内容 {len(data)} 字节，和记录 {size} 字节对不上，已丢弃"}
+    if hashlib.md5(data).hexdigest() != md5:
+        return {"ok": False, "reason": "mismatch", "error": "下载到的内容 MD5 对不上，已丢弃"}
+    ext = os.path.splitext(name or "")[1].lower()
+    if ext not in IMG_EXTS:
+        ext = ".jpg"
+    tmp_dir = os.path.join(WORK, "media_fetch_tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, md5 + ext)
+    with open(tmp, "wb") as handle:
+        handle.write(data)
+    try:
+        h = media_add_path(conn, tmp, md5)
+        if not _media_file_ok(conn, h):
+            # media 表里有旧记录但文件早没了：media_add_path 不会再落盘，这里补写
+            dst_dir = os.path.join(media_dir(), h[:2])
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = os.path.join(dst_dir, h + ext)
+            shutil.copy2(tmp, dst)
+            conn.execute("update media set path=?, ext=? where hash=?", (dst, ext, h))
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    conn.execute("update msg_media set hash=? where kind='image' and md5=? and hash is null",
+                 (h, md5))
+    conn.commit()
+    return {"ok": True, "hash": h, "source": "download", "bytes": len(data)}
 
 
 def backfill():

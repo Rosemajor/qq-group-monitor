@@ -14,6 +14,7 @@ import os
 import socket
 import sqlite3
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,6 +24,7 @@ import model  # noqa: E402
 import msg_media  # noqa: E402
 import rules  # noqa: E402
 import user_features  # noqa: E402
+import poll_once  # noqa: E402
 from poll_once import poll  # noqa: E402
 from snapshot import OUT, db_dir  # noqa: E402
 
@@ -71,6 +73,37 @@ def lower_windows_priority():
 
 
 MIN_INGEST_INTERVAL = 2.0
+_FUNNEL_LOCK = threading.Lock()
+_FUNNEL_RUNNING = {"busy": False}
+
+
+def _funnel_refresh_once(db, cfg):
+    """消息总数缓存每 6 小时刷一次；全表扫要 65 秒，放后台线程，别卡住采集循环。"""
+    if not os.path.exists(poll_once.FUNNEL_TOTALS_FILE):
+        need = True
+    else:
+        try:
+            with open(poll_once.FUNNEL_TOTALS_FILE, encoding="utf-8") as handle:
+                need = time.time() - float(json.load(handle).get("ts") or 0) >= poll_once.FUNNEL_TOTALS_TTL
+        except (OSError, ValueError, TypeError):
+            need = True
+    if not need:
+        return
+    with _FUNNEL_LOCK:
+        if _FUNNEL_RUNNING["busy"]:
+            return
+        _FUNNEL_RUNNING["busy"] = True
+
+    def run():
+        try:
+            poll_once.refresh_funnel_totals()
+        except Exception as exc:
+            print(f"  消息总数刷新失败：{type(exc).__name__} {exc}", flush=True)
+        finally:
+            with _FUNNEL_LOCK:
+                _FUNNEL_RUNNING["busy"] = False
+
+    threading.Thread(target=run, daemon=True, name="qq-funnel").start()
 
 
 def ingest(db, cfg, filt, verbose=True):
@@ -258,6 +291,7 @@ def main():
                     time.sleep(wait)
                     watcher.consume()
             due = first or changed or time.time() - t0 >= cfg["poll_seconds"]
+            _funnel_refresh_once(db, cfg)
             try:
                 added_rows = added = 0
                 lag = None

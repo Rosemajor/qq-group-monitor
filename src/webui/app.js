@@ -6,16 +6,35 @@ const V = document.getElementById('view');
 const TB = document.getElementById('toolbar');
 const CH = document.getElementById('chips');
 
-const jget = (u) => fetch(u, { cache: 'no-store' }).then(async (r) => {
-  const data = await r.json();
+/* 本机回环会随机把某条连接卡住十几秒（实测同一响应 60ms 与 19s 交替）。
+   GET 是幂等的，超时后重试；POST 有副作用，只限时不重试。 */
+const REQ_TIMEOUT = 9000;
+async function reqRaw(u, init, retries, timeout) {
+  let err = new Error('请求失败');
+  for (let i = 0; i <= retries; i++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeout || REQ_TIMEOUT);
+    try {
+      const r = await fetch(u, Object.assign({ cache: 'no-store', signal: ctl.signal }, init));
+      return await r.json();
+    } catch (e) {
+      err = e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw err;
+}
+const jget = (u) => reqRaw(u, null, 2).then((data) => {
   // 后端出错时返回 {error:...}，不能让它被当成空列表显示成「没有命中」
   if (data && !Array.isArray(data) && data.error) throw new Error(data.error);
   return data;
 });
-const jpost = (u, body = {}) => fetch(u, {
+// ComfyUI 的 /object_info 全量有 15MB，实测要 20-30 秒，9 秒默认超时会误报失败
+const SLOW_REQ_TIMEOUT = 90000;
+const jpost = (u, body = {}, timeout = 0) => reqRaw(u, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-}).then(async (r) => {
-  const data = await r.json();
+}, 0, timeout).then((data) => {
   if (!data || !data.ok) throw new Error((data && data.error) || '请求失败');
   return data;
 });
@@ -206,12 +225,18 @@ function renderChips() {
 }
 
 /* ===== 会话列表 ===== */
+let sessionSig = '';
 function renderSessions() {
   const box = document.getElementById('sessionItems');
   const kw = document.getElementById('sessionSearch').value.trim();
-  box.innerHTML = '';
   const list = S.groups.filter(g => !kw || (g.name || '').includes(kw) || String(g.code).includes(kw));
   document.getElementById('sessionCount').textContent = `${list.length} / ${S.groups.length}`;
+  // 15 秒轮询会反复调用：数据没变就不重建，变了也保留滚动位置
+  const sig = S.group + '|' + kw + '|' + list.map(g => `${g.code}:${g.unread || 0}:${g.last || 0}:${g.name || ''}`).join(',');
+  if (sig === sessionSig && box.childElementCount) return;
+  sessionSig = sig;
+  const top = box.scrollTop;
+  box.innerHTML = '';
   const items = document.createDocumentFragment();
   for (const g of list) {
     const b = el('button', 'session-item' + (S.group === g.code ? ' active' : ''));
@@ -227,6 +252,7 @@ function renderSessions() {
     items.append(b);
   }
   box.append(items);
+  box.scrollTop = top;
 }
 
 /* ===== 工具栏 ===== */
@@ -359,16 +385,18 @@ function renderMessageMedia(row) {
   if (missing.length) {
     const grid = el('div', 'msg-media-grid');
     for (const item of missing.slice(0, 4)) {
-      const tile = el('div', 'msg-media-thumb msg-media-placeholder');
-      tile.title = `${item.name}\nQQ 还没把这张图下载到本机，在 QQ 里看过之后会自动补上`;
-      tile.append(el('span', null, '图片未缓存'));
+      const tile = el('button', 'msg-media-thumb msg-media-placeholder');
+      tile.type = 'button';
+      tile.title = `${item.name}\n点击尝试下载原图；也可以在 QQ 里打开这条消息，缓存后会自动补上`;
+      tile.append(el('span', null, '图片未缓存'), el('span', 'msg-media-hint', '点击下载原图'));
+      tile.onclick = () => fetchMissingImage(tile, row.rowid, item);
       grid.append(tile);
     }
     box.append(grid);
   }
   if (images.length > cached.length) {
     box.append(el('div', 'msg-media-missing',
-      `${images.length - cached.length} 张图片本机 QQ 尚未下载，本工具不联网补图；在 QQ 里打开过会自动显示`));
+      `${images.length - cached.length} 张图片本机 QQ 尚未下载；点占位图可尝试下载原图，或在 QQ 里打开这条消息后自动补上`));
   }
   for (const item of items.filter(x => x.kind === 'video')) {
     const card = el('div', 'msg-media-video');
@@ -506,7 +534,7 @@ function voiceStatusJob(id, button) {
   if (!stopped) button._voiceTimer = setTimeout(check, 800);
 }
 
-function bubble(row, isHit) {
+function bubble(row, isHit, hideGroup) {
   const wrap = el('div', 'msg' + (row.mine ? ' mine' : '') + (isHit ? ' msg-hit' : ''));
   wrap.dataset.rowid = String(row.rowid);
   wrap.dataset.code = String(row.code || 0);
@@ -517,7 +545,7 @@ function bubble(row, isHit) {
   const body = el('div', 'msg-body');
   const head = el('div', 'msg-head');
   head.append(el('b', null, row.who || '(未知)'), el('span', null, fmtTime(row.ts, true)));
-  if (!row.mine && row.gname) head.append(el('span', null, '·'), el('span', null, row.gname));
+  if (!hideGroup && !row.mine && row.gname) head.append(el('span', null, '·'), el('span', null, row.gname));
   const copy = el('button', 'msg-copy', '复制');
   copy.type = 'button';
   copy.title = '复制这条消息的完整文本';
@@ -531,7 +559,14 @@ function bubble(row, isHit) {
       showToast('复制失败，请手动选择文本');
     }
   };
-  body.append(head, copy);
+  const comfyBtn = el('button', 'msg-copy msg-comfy', '出图');
+  comfyBtn.type = 'button';
+  comfyBtn.title = '把这条消息的文本当提示词，直接发给 ComfyUI 工作流';
+  comfyBtn.disabled = !(row.text || '').trim();
+  comfyBtn.onclick = () => openComfy((row.text || '').trim());
+  const acts = el('div', 'msg-tools');
+  acts.append(copy, comfyBtn);
+  body.append(head, acts);
   const bub = el('div', 'bubble');
   const media = renderMessageMedia(row);
   const voice = renderVoiceMessage(row);
@@ -747,24 +782,33 @@ async function viewStream(append = false) {
   const qs = `?group=${S.group}&days=${S.streamDays}&onlyHits=${S.onlyHits ? 1 : 0}&offset=${S.offset}`;
   const rows = await jget('/api/stream' + qs);
   if (S.view !== 'stream' || S.streamGen !== generation) return;
-  if (!rows.length) { V.append(el('div', 'ct-hint', append ? '没有更早的了。' : '这段时间没有记录（本机库只存同步到这台机器的消息）')); return; }
+  const moreBox = el('div', 'more');
+  for (const old of V.querySelectorAll('.more')) old.remove();
+  if (!rows.length) {
+    if (append) { moreBox.append(el('span', 'ct-hint', '没有更多了。')); V.append(moreBox); }
+    else V.append(el('div', 'ct-hint', '这段时间没有记录（本机库只存同步到这台机器的消息）'));
+    return;
+  }
   let last = null;
   const items = document.createDocumentFragment();
   for (const r of rows) {
     if (dayKey(r.ts) !== last) { items.append(el('div', 'day-sep', new Date(r.ts * 1000).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }))); last = dayKey(r.ts); }
-    items.append(bubble(r, !!r.hit));
+    items.append(bubble(r, !!r.hit, true));
   }
   V.append(items);
   observeHitReads();
-  const more = el('button', 'ct-btn', '加载更早的');
   S.offset += rows.length;
-  for (const old of V.querySelectorAll('.more')) old.remove();
+  if (rows.length < 200) {
+    moreBox.append(el('span', 'ct-hint', '没有更多了。'));
+    V.append(moreBox);
+    return;
+  }
+  const more = el('button', 'ct-btn', '加载更早的');
   bindAutoLoad(more, async () => {
     await viewStream(true);
   });
-  const box = el('div', 'more');
-  box.append(more);
-  V.append(box);
+  moreBox.append(more);
+  V.append(moreBox);
 }
 
 let streamRefreshing = false;
@@ -787,7 +831,7 @@ async function refreshStream() {
         items.append(el('div', 'day-sep', new Date(row.ts * 1000).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })));
         last = dayKey(row.ts);
       }
-      items.append(bubble(row, !!row.hit));
+      items.append(bubble(row, !!row.hit, true));
     }
     V.prepend(items);
     S.offset += fresh.length;
@@ -801,6 +845,7 @@ async function refreshStream() {
 async function viewRules() {
   TB.innerHTML = '';
   const cfg = S.cfg || await jget('/api/config');
+  if (S.view !== 'rules') return;
   S.cfg = cfg;
   V.innerHTML = '';
   const grid = el('div', 'grid2');
@@ -820,20 +865,40 @@ async function viewRules() {
   boxes.style.cssText = 'display:flex;flex-direction:column;gap:2px;max-height:300px;overflow:auto';
   boxes.classList.add('ct-scroll');
   const set = new Set(cfg.groups);
+  const tools = el('div');
+  tools.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:6px';
+  const search = el('input', 'ct-input');
+  search.placeholder = '搜群名或群号';
+  search.style.cssText = 'flex:1;min-width:0;padding:5px 10px;font-size:13px';
+  const only = el('label', 'ct-switch');
+  const onlyCb = el('input'); onlyCb.type = 'checkbox';
+  only.append(onlyCb, el('span'), document.createTextNode(' 只看已选'));
+  tools.append(search, only);
+  let gkw = '';
+  let onlyChecked = false;
   const drawGroups = () => {
     boxes.innerHTML = '';
     if (!S.groupsAllReady) {
       boxes.append(el('div', 'ct-hint', '正在后台加载近 90 天群统计，不影响其他页面…'));
       return;
     }
-    for (const g of S.groupsAll) {
+    const low = gkw.toLowerCase();
+    const list = S.groupsAll.filter(g => (!onlyChecked || set.has(g.code))
+      && (!low || String(g.name || '').toLowerCase().includes(low) || String(g.code).includes(low)));
+    if (!list.length) { boxes.append(el('div', 'ct-hint', '没有匹配的群')); return; }
+    for (const g of list) {
       const lab = el('label', 'ct-checkbox');
       const cb = el('input'); cb.type = 'checkbox'; cb.checked = set.has(g.code);
-      cb.onchange = () => { cb.checked ? cfg.groups.push(g.code) : cfg.groups.splice(cfg.groups.indexOf(g.code), 1); };
+      cb.onchange = () => {
+        cb.checked ? cfg.groups.push(g.code) : cfg.groups.splice(cfg.groups.indexOf(g.code), 1);
+        if (onlyChecked) drawGroups();
+      };
       lab.append(cb, el('span', null, `${g.name || '群 ' + g.code}`), el('span', 'ct-hint', ` 近90天${g.recent}`));
       boxes.append(lab);
     }
   };
+  search.oninput = () => { gkw = search.value.trim(); drawGroups(); };
+  onlyCb.onchange = () => { onlyChecked = onlyCb.checked; drawGroups(); };
   drawGroups();
   if (!S.groupsAllReady) {
     ensureGroupsAll().then(() => {
@@ -844,7 +909,7 @@ async function viewRules() {
       boxes.append(el('div', 'ct-hint err', '群统计加载失败：' + error.message));
     });
   }
-  c2.append(boxes);
+  c2.append(tools, boxes);
   const count = el('div', 'ct-hint', `已选 ${cfg.groups.length} 个群`);
   boxes.addEventListener('change', () => { count.textContent = `已选 ${cfg.groups.length} 个群`; });
   c2.append(count);
@@ -874,7 +939,12 @@ async function viewRules() {
   override.style.gridColumn = '1 / -1';
   const groupPick = el('select', 'ct-select');
   groupPick.style.width = '260px';
-  for (const g of S.groups) groupPick.append(opt(g.code, g.name || `群 ${g.code}`));
+  const groupNames = new Map(S.groups.map(g => [g.code, g.name]));
+  const pickCodes = [...new Set([...cfg.groups, ...Object.keys(cfg.group_rules || {}).map(Number)])];
+  for (const code of pickCodes) {
+    groupPick.append(opt(code, (groupNames.get(code) || `群 ${code}`) + (set.has(code) ? '' : '（不在监控范围）')));
+  }
+  if (!pickCodes.length) groupPick.append(opt('', '（还没勾选监控群）'));
   const edit = el('div');
   edit.style.cssText = 'margin-top:12px';
   const drawOverride = () => {
@@ -926,7 +996,7 @@ async function viewRules() {
   };
   groupPick.onchange = drawOverride;
   override.append(groupPick, edit);
-  if (S.groups.length) groupPick.value = String(S.groups[0].code);
+  if (pickCodes.length) groupPick.value = String(pickCodes[0]);
   drawOverride();
   grid.append(override);
   V.append(grid);
@@ -965,24 +1035,45 @@ function field(name, node, hint) {
   return w;
 }
 
+const LOG_ERR = /不可用|异常|错误|失败|超时|error|traceback|exception/i;
 async function viewLogs() {
   TB.innerHTML = '';
+  const refresh = el('button', 'ct-btn', '刷新');
+  refresh.onclick = () => viewLogs();
+  const onlySw = el('label', 'ct-switch');
+  const onlyCb = el('input'); onlyCb.type = 'checkbox'; onlyCb.checked = !!S.logOnlyErr;
+  onlySw.append(onlyCb, el('span'), document.createTextNode(' 只看异常'));
+  onlyCb.onchange = () => { S.logOnlyErr = onlyCb.checked; viewLogs(); };
+  TB.append(refresh, onlySw, el('span', 'ct-hint', '每次打开/刷新取最近 60 轮；备注含「不可用 / 异常 / 错误」的行标红'));
   const rows = await jget('/api/logs');
+  if (S.view !== 'logs') return;
   V.innerHTML = '';
+  const errRows = rows.filter(r => LOG_ERR.test(r.note || ''));
+  const list = S.logOnlyErr ? errRows : rows;
   const wrap = el('div', 'ct-table-wrap');
   const t = el('table', 'ct-table');
   t.innerHTML = '<thead><tr><th>时间</th><th>新增消息</th><th>进候选</th><th>新增精品</th>'
     + '<th>数据落后</th><th>本轮用时</th><th>批次 / 异常</th></tr></thead>';
   const tb = el('tbody');
-  for (const r of rows) {
+  for (const r of list) {
     const tr = el('tr');
+    const bad = LOG_ERR.test(r.note || '');
     for (const v of [fmtTime(r.ts, true), r.added, r.cand, r.hits, r.lag == null ? '—' : r.lag + 's',
-                     (r.secs || 0).toFixed(1) + 's', r.note || '—']) tr.append(el('td', null, v));
+                     (r.secs || 0).toFixed(1) + 's']) tr.append(el('td', null, v));
+    tr.append(el('td', bad ? 'log-err' : null, r.note || '—'));
+    tb.append(tr);
+  }
+  if (!list.length) {
+    const tr = el('tr');
+    const td = el('td', 'ct-hint', S.logOnlyErr ? '最近 60 轮没有异常记录。' : '还没有运行日志。');
+    td.colSpan = 7;
+    tr.append(td);
     tb.append(tr);
   }
   t.append(tb);
   wrap.append(t);
-  V.append(wrap, el('div', 'ct-hint', `最近 ${rows.length} 轮。备注里出现「模型不可用」说明打分模型服务没起来（当前 ${(S.status || {}).model_base || '未配置'}）。`));
+  V.append(wrap, el('div', 'ct-hint',
+    `最近 ${rows.length} 轮，其中异常/模型不可用 ${errRows.length} 轮。备注里出现「模型不可用」说明打分模型服务没起来（当前 ${(S.status || {}).model_base || '未配置'}）。`));
 }
 
 async function viewReports() {
@@ -1070,9 +1161,15 @@ async function viewReports() {
   V.append(grid);
 }
 
+let statusReloadTimer = 0;
 async function viewStatus() {
+  clearTimeout(statusReloadTimer);
   TB.innerHTML = '';
+  const refresh = el('button', 'ct-btn', '刷新');
+  refresh.onclick = () => viewStatus();
+  TB.append(refresh, el('span', 'ct-hint', '漏斗与排行在进入本页时计算一次，点刷新可重算'));
   const f = await jget('/api/funnel');
+  if (S.view !== 'status') return;
   V.innerHTML = '';
   const grid = el('div', 'grid2');
   const c = card('漏斗（当前监控范围）');
@@ -1149,7 +1246,8 @@ async function viewStatus() {
                         ['数据库', f.db_path], ['库大小', (f.db_mb || 0) + ' MB'],
                         ['采集方式', f.collector || '—'],
                         ['目录监听', f.watch_mode ? `${f.watch_mode} / ${f.watch_events ?? 0} 次事件` : '—'],
-                        ['快照同步（近轮）', f.copy_secs + 's'], ['兜底间隔', f.poll_seconds + 's']]) {
+                        ['快照同步（近轮）', f.copy_secs == null ? '—' : f.copy_secs + 's'],
+                        ['兜底间隔', f.poll_seconds == null ? '—' : f.poll_seconds + 's']]) {
     const line = el('div', null);
     line.style.cssText = 'display:flex;gap:8px;font-size:13px;margin:5px 0';
     line.append(el('span', 'ct-hint', k), el('span', null, String(v ?? '—')));
@@ -1165,6 +1263,11 @@ async function viewStatus() {
   ].join('\n')));
   grid.append(c3, c4);
   V.append(grid);
+  if (f.totals_loading) {
+    statusReloadTimer = setTimeout(() => {
+      if (S.view === 'status') viewStatus().catch(() => {});
+    }, 5000);
+  }
 }
 
 /* ===== CT-Agent ===== */
@@ -1296,11 +1399,148 @@ function settleAgentApproval(approved) {
   request.resolve(approved);
 }
 
+/* 助手回复的迷你 markdown：只建 DOM 节点，绝不拼 HTML 字符串 */
+function inlineMd(text, parent) {
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok[0] === '`') parent.append(el('code', null, tok.slice(1, -1)));
+    else if (tok.startsWith('**') || tok.startsWith('__')) parent.append(el('strong', null, tok.slice(2, -2)));
+    else if (tok.startsWith('~~')) parent.append(el('del', null, tok.slice(2, -2)));
+    else if (tok[0] === '[') {
+      const mm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(tok);
+      const a = el('a', null, mm[1]);
+      a.href = mm[2];
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      parent.append(a);
+    } else parent.append(el('em', null, tok.slice(1, -1)));
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const para = [];
+  const flushPara = () => {
+    if (!para.length) return;
+    const p = el('p');
+    para.forEach((line, idx) => { if (idx) p.append(el('br')); inlineMd(line, p); });
+    frag.append(p);
+    para.length = 0;
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^\s*(```|~~~)/.exec(line);
+    if (fence) {
+      flushPara();
+      const mark = fence[1];
+      const code = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith(mark)) { code.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const pre = el('pre');
+      pre.append(el('code', null, code.join('\n')));
+      frag.append(pre);
+      continue;
+    }
+    if (!line.trim()) { flushPara(); i++; continue; }
+    const h = /^\s*(#{1,6})\s+(.*)$/.exec(line);
+    if (h) {
+      flushPara();
+      const head = el('div', 'agent-h agent-h' + Math.min(h[1].length, 4));
+      inlineMd(h[2].trim(), head);
+      frag.append(head);
+      i++;
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); frag.append(el('hr')); i++; continue; }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      flushPara();
+      const ul = el('ul');
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = el('li');
+        inlineMd(lines[i].replace(/^\s*[-*+]\s+/, ''), li);
+        ul.append(li);
+        i++;
+      }
+      frag.append(ul);
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      flushPara();
+      const ol = el('ol');
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        const li = el('li');
+        inlineMd(lines[i].replace(/^\s*\d+[.)]\s+/, ''), li);
+        ol.append(li);
+        i++;
+      }
+      frag.append(ol);
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      flushPara();
+      const bq = el('blockquote');
+      let first = true;
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        if (!first) bq.append(el('br'));
+        first = false;
+        inlineMd(lines[i].replace(/^\s*>\s?/, ''), bq);
+        i++;
+      }
+      frag.append(bq);
+      continue;
+    }
+    if (line.includes('|') && /^\s*\|?.+\|.+\|?\s*$/.test(line)
+        && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+      flushPara();
+      const cells = (s) => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(x => x.trim());
+      const table = el('table', 'agent-table');
+      const thead = el('thead');
+      const trh = el('tr');
+      for (const c of cells(line)) { const th = el('th'); inlineMd(c, th); trh.append(th); }
+      thead.append(trh);
+      const tbody = el('tbody');
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        const tr = el('tr');
+        const cs = cells(lines[i]);
+        for (let c = 0; c < Math.max(cs.length, 1); c++) { const td = el('td'); inlineMd(cs[c] || '', td); tr.append(td); }
+        tbody.append(tr);
+        i++;
+      }
+      table.append(thead, tbody);
+      frag.append(table);
+      continue;
+    }
+    para.push(line);
+    i++;
+  }
+  flushPara();
+  return frag;
+}
+
+function fillAgentBubble(bubble, role, text) {
+  if (role === 'user') { bubble.classList.remove('md'); bubble.textContent = text || ''; return; }
+  bubble.classList.add('md');
+  bubble.textContent = '';
+  bubble.append(renderMarkdown(text || ''));
+}
+
 function agentBubble(role, text, files) {
   const wrap = el('div', 'agent-msg' + (role === 'user' ? ' user' : ''));
   wrap.append(el('div', 'avatar', role === 'user' ? '我' : 'AI'));
   const body = el('div', 'agent-body');
-  body.append(el('div', 'agent-bubble', text || ''));
+  const bubble = el('div', 'agent-bubble');
+  fillAgentBubble(bubble, role, text || '');
+  body.append(bubble);
   for (const f of files || []) {
     if (f.hash) {
       const im = el('img', 'att-thumb');
@@ -1313,7 +1553,7 @@ function agentBubble(role, text, files) {
     }
   }
   wrap.append(body);
-  return { wrap, bubble: body.firstChild };
+  return { wrap, bubble };
 }
 
 async function viewAgent() {
@@ -1425,6 +1665,7 @@ async function agentSend(ta, send, log) {
   const atts = S.agentFiles.map((f) => ({ name: f.name, bytes: f.bytes, hash: f.hash || null }));
   S.agent.push({ role: 'user', content: text, files: atts.length ? atts : null });
   log.append(agentBubble('user', text, atts).wrap);  const asst = agentBubble('assistant', '');
+  asst.bubble.classList.remove('md');
   asst.bubble.classList.add('streaming');
   log.append(asst.wrap);
   log.scrollTop = log.scrollHeight;
@@ -1482,6 +1723,7 @@ async function agentSend(ta, send, log) {
     slot.content += (slot.content ? '\n' : '') + note;
     asst.bubble.textContent = slot.content;
   }
+  fillAgentBubble(asst.bubble, 'assistant', slot.content);
   asst.bubble.classList.remove('streaming');
   S.agentBusy = false;
   S.agentAbort = null;
@@ -1699,14 +1941,554 @@ function applySession(s) {
   S.agentWorkdir = s.workdir || '';
 }
 
-function previewImage(hash, name) {
-  document.getElementById('dialogTitle').textContent = '图片预览 · ' + name;
+/* ===== 一键送 ComfyUI 出图 ===== */
+async function pollComfy(promptId, box, seed) {
+  const token = (box.__poll = (box.__poll || 0) + 1);
+  box.innerHTML = '';
+  const line = el('div', 'ct-hint');
+  const head = '任务 #' + promptId.slice(0, 8) + (seed != null ? ' · 种子 ' + seed : '');
+  line.textContent = head;
+  box.append(line);
+  const deadline = Date.now() + 15 * 60 * 1000;
+  let misses = 0;
+  while (Date.now() < deadline) {
+    if (!document.getElementById('dialog').open) return;
+    let r = null;
+    try {
+      r = await jpost('/api/comfy/status', { prompt_id: promptId });
+    } catch (e) {
+      line.textContent = head + ' · 查询失败（重试中）：' + (e.message || e);
+    }
+    if (box.__poll !== token) return;
+    if (r) {
+      if (r.state === 'done') {
+        line.textContent = head + ' · 出图完成';
+        const imgs = (r.images || []).slice(0, 8);
+        if (imgs.length) {
+          const grid = el('div', 'comfy-imgs');
+          for (const im of imgs) {
+            const a = el('a', 'comfy-img');
+            a.href = im.url; a.target = '_blank'; a.rel = 'noopener';
+            a.title = (im.type === 'output' ? '最终图' : '预览图') + ' · ' + im.filename + '（点击看大图）';
+            const img = el('img');
+            img.src = im.url; img.loading = 'lazy'; img.alt = im.filename;
+            a.append(img);
+            grid.append(a);
+          }
+          box.append(grid);
+        }
+        if (r.error) box.append(el('div', 'ct-hint err', '有一处节点执行报错：' + r.error));
+        if (!imgs.length && !r.error) box.append(el('div', 'ct-hint', '没有输出图片（工作流里没接保存/预览节点？）'));
+        return;
+      }
+      if (r.state === 'error') {
+        line.textContent = head + ' · 失败：' + (r.error || '未知错误');
+        return;
+      }
+      if (r.state === 'unknown') {
+        misses += 1;
+        if (misses >= 3) {
+          line.textContent = head + ' · ComfyUI 里查不到这个任务了（服务可能重启过，或历史被清空）';
+          return;
+        }
+      } else {
+        misses = 0;
+      }
+      line.textContent = r.state === 'running' ? head + ' · 生成中…'
+        : r.state === 'queued' ? head + ' · 排队中' + (r.position ? '（第 ' + r.position + ' 位）' : '') + '…'
+        : head + ' · 等待 ComfyUI 回应…';
+    }
+    await new Promise((res) => setTimeout(res, 2500));
+  }
+  line.textContent = head + ' · 等了 15 分钟还没完，去 ComfyUI 看吧';
+}
+
+async function openComfy(text) {
+  document.getElementById('dialogTitle').textContent = '发送到 ComfyUI';
+  const dlg = document.getElementById('dialog');
   const body = document.getElementById('dialogBody');
   body.innerHTML = '';
-  const big = el('img', 'media-full');
-  big.src = '/api/media/' + hash;
-  body.append(big);
-  document.getElementById('dialog').showModal();
+  const prompt = el('textarea', 'ct-textarea comfy-prompt');
+  prompt.rows = 3;
+  prompt.value = text;
+  prompt.placeholder = '提示词（已预填消息正文，可以改）';
+  body.append(prompt);
+  let info;
+  try {
+    info = await jget('/api/comfy');
+  } catch (e) {
+    body.append(el('div', 'ct-empty err', '读工作流失败：' + (e.message || e)));
+    if (!dlg.open) dlg.showModal();
+    return;
+  }
+  // 服务地址：在线探测 + 界面里改（写进 work/config.json 的 comfy_server）
+  const srv = el('div', 'comfy-server');
+  srv.append(el('span', 'comfy-server-url', '服务：' + info.server));
+  const pingBtn = el('button', 'ct-btn comfy-link comfy-ping', '测在线');
+  pingBtn.type = 'button';
+  pingBtn.title = '请求 /system_stats 看 ComfyUI 是否在线';
+  pingBtn.onclick = async () => {
+    pingBtn.disabled = true; pingBtn.textContent = '探测中…';
+    pingBtn.classList.remove('ok', 'err');
+    try {
+      const r = await jpost('/api/comfy/ping', {});
+      if (r.online) {
+        pingBtn.textContent = '在线 · ' + r.ms + 'ms';
+        pingBtn.title = r.version ? 'ComfyUI ' + r.version : '在线';
+        pingBtn.classList.add('ok');
+      } else {
+        pingBtn.textContent = '连不上';
+        pingBtn.title = r.error || '连不上';
+        pingBtn.classList.add('err');
+      }
+    } catch (e) {
+      pingBtn.textContent = '连不上';
+      pingBtn.title = String((e && e.message) || e);
+      pingBtn.classList.add('err');
+    }
+    pingBtn.disabled = false;
+  };
+  const editBtn = el('button', 'ct-btn comfy-link', '改地址');
+  editBtn.type = 'button';
+  editBtn.title = '改 ComfyUI 服务地址（保存到配置，所有工作流共用）';
+  editBtn.onclick = () => {
+    if (srv.querySelector('.comfy-srv-edit')) return;
+    const box = el('div', 'comfy-srv-edit');
+    const inp = el('input', 'ct-input');
+    inp.value = info.server;
+    inp.placeholder = 'http://127.0.0.1:8188';
+    const saveBtn = el('button', 'ct-btn', '保存地址');
+    saveBtn.type = 'button';
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        await jpost('/api/config', { comfy_server: inp.value.trim() });
+        showToast('ComfyUI 地址已保存');
+        openComfy(prompt.value);
+      } catch (e) {
+        showToast('保存失败：' + (e.message || e));
+        saveBtn.disabled = false;
+      }
+    };
+    const cancel = el('button', 'ct-btn', '取消');
+    cancel.type = 'button';
+    cancel.onclick = () => box.remove();
+    box.append(inp, saveBtn, cancel);
+    srv.append(box);
+    inp.focus();
+    inp.select();
+  };
+  srv.append(pingBtn, editBtn);
+  body.append(srv);
+
+  const jobs = (info.jobs || []).slice();
+  const jobsWrap = el('div', 'comfy-jobs');
+  const renderJobs = () => {
+    jobsWrap.innerHTML = '';
+    if (!jobs.length) return;
+    const jhead = el('div', 'comfy-jobs-head');
+    jhead.append(el('b', null, '最近出图（' + jobs.length + '）'));
+    const clr = el('button', 'ct-btn comfy-link', '清空记录');
+    clr.type = 'button';
+    clr.title = '只清这里的记录，不删 ComfyUI 里的历史和图';
+    clr.onclick = async () => {
+      try {
+        await jpost('/api/comfy/jobs_clear', {});
+        jobs.length = 0;
+        renderJobs();
+      } catch (e) {
+        showToast('清空失败：' + (e.message || e));
+      }
+    };
+    jhead.append(clr);
+    jobsWrap.append(jhead);
+    for (const j of jobs) {
+      const jr = el('div', 'comfy-job');
+      const meta = el('div', 'comfy-job-meta');
+      if (j.ts) meta.append(el('span', 'comfy-job-time', fmtTime(j.ts, true)));
+      meta.append(el('b', null, j.workflow || '工作流'));
+      if (j.seed != null) meta.append(el('span', 'ct-hint', '种子 ' + j.seed));
+      if (j.text) meta.append(el('span', 'comfy-job-text', '「' + j.text + '」'));
+      const look = el('button', 'ct-btn', '看结果');
+      look.type = 'button';
+      look.title = '重新查这个任务的结果图（任务 #' + String(j.prompt_id || '').slice(0, 8) + '）';
+      const jout = el('div', 'comfy-result');
+      look.onclick = () => pollComfy(String(j.prompt_id || ''), jout, j.seed);
+      jr.append(meta, look, jout);
+      jobsWrap.append(jr);
+    }
+  };
+
+  if (!info.workflows.length) {
+    body.append(el('div', 'ct-empty', '还没有工作流。在下方填 ComfyUI 导出的 API 格式 JSON 文件路径，点「导入」。'));
+  }
+  const list = el('div', 'comfy-list');
+  for (const w of info.workflows) {
+    const row = el('div', 'comfy-row');
+    const head = el('div', 'comfy-head');
+    head.append(el('b', null, w.name));
+    const tnodes = w.text_nodes || [];
+    if (tnodes.length > 1) {
+      const pick = el('select', 'ct-select comfy-node-pick');
+      pick.title = '工作流里有多个文本节点，选哪个当提示词';
+      for (const t of tnodes) {
+        const opt = el('option', null, '提示词节点 #' + t[0] + ' ' + t[1] + (t[2] ? ' · ' + t[2] : ''));
+        opt.value = String(t[0]);
+        pick.append(opt);
+      }
+      pick.value = String(w.prompt_node || '');
+      if (!pick.value) pick.value = String(tnodes[0][0]);
+      pick.onchange = async () => {
+        pick.disabled = true;
+        try {
+          await jpost('/api/comfy/node', { id: w.id, prompt_node: pick.value });
+          w.prompt_node = pick.value;
+          showToast('提示词节点已改成 #' + pick.value);
+        } catch (e) {
+          showToast('改节点失败：' + (e.message || e));
+          pick.value = String(w.prompt_node || '');
+        }
+        pick.disabled = false;
+      };
+      head.append(pick);
+    } else {
+      head.append(el('span', 'ct-hint', ' 提示词节点 ' + (w.prompt_node || '未指定')));
+    }
+    if (!w.exists) head.append(el('span', 'ct-hint err', ' · 文件丢失'));
+    row.append(head);
+    const ctl = {};
+    const kn = w.knobs || [];
+    const dup = {};
+    for (const k of kn) dup[k.label] = (dup[k.label] || 0) + 1;
+    if (kn.length) {
+      const knobsBox = el('div', 'comfy-knobs');
+      for (const k of kn) {
+        const cell = el('label', 'comfy-knob');
+        if (k.kind === 'enum') cell.classList.add('comfy-knob-wide');
+        if (k.title) cell.title = k.title + '（节点 #' + k.nid + '）';
+        cell.append(el('span', 'comfy-knob-label', k.label + (dup[k.label] > 1 ? ' #' + k.nid : '')));
+        let inp;
+        if (k.kind === 'enum') {
+          inp = el('select', 'ct-select');
+          for (const o of k.options || []) {
+            const opt = el('option', null, o);
+            opt.value = o;
+            inp.append(opt);
+          }
+          inp.value = k.current;
+        } else if (k.kind === 'seed') {
+          inp = el('input', 'ct-input');
+          inp.type = 'number'; inp.min = '0'; inp.step = '1';
+          inp.placeholder = '留空 = 每次随机';
+          if (k.current >= 0) inp.value = String(k.current);
+          inp.title = k.current < 0
+            ? '工作流里是 -1（ComfyUI 前端的随机标记）；提交时由本工具滚一个随机种子，用完会显示'
+            : '留空 = 用工作流里固定的种子';
+        } else {
+          inp = el('input', 'ct-input');
+          inp.type = 'number';
+          inp.step = k.kind === 'int' ? '1' : '0.1';
+          if (k.min !== undefined) inp.min = String(k.min);
+          if (k.max !== undefined) inp.max = String(k.max);
+          inp.value = String(k.current);
+        }
+        cell.append(inp);
+        knobsBox.append(cell);
+        ctl[k.nid + '|' + k.field] = { k, inp };
+      }
+      row.append(knobsBox);
+    }
+    const out = el('div', 'comfy-result');
+    const send = el('button', 'ct-btn', '发送出图');
+    send.onclick = async () => {
+      const txt = prompt.value.trim();
+      if (!txt) { showToast('提示词是空的'); prompt.focus(); return; }
+      const overrides = {};
+      let seed = null, bad = '';
+      for (const key of Object.keys(ctl)) {
+        const { k, inp } = ctl[key];
+        const raw = String(inp.value).trim();
+        if (k.kind === 'seed') {
+          if (raw === '') continue;
+          const n = Number(raw);
+          if (!Number.isInteger(n) || n < 0) { bad = '种子要填非负整数'; break; }
+          seed = n;
+        } else if (k.kind === 'enum') {
+          (overrides[k.nid] = overrides[k.nid] || {})[k.field] = raw;
+        } else {
+          const n = Number(raw);
+          if (raw === '' || Number.isNaN(n)) { bad = k.label + ' 不是数字'; break; }
+          (overrides[k.nid] = overrides[k.nid] || {})[k.field] = k.kind === 'int' ? Math.round(n) : n;
+        }
+      }
+      if (bad) { showToast(bad); return; }
+      send.disabled = true; send.textContent = '提交中…';
+      try {
+        const r = await jpost('/api/comfy/send', { id: w.id, text: txt, overrides, seed }, SLOW_REQ_TIMEOUT);
+        if (!r.ok) throw new Error(r.error || '提交失败');
+        send.disabled = false; send.textContent = '发送出图';
+        showToast('已提交 ComfyUI：' + r.prompt_id);
+        window.__comfyLast = { promptId: r.prompt_id, server: info.server, seed: r.seed };
+        const job = r.job || { prompt_id: r.prompt_id, workflow: r.workflow || w.name, wf_id: w.id,
+          seed: r.seed, text: txt.slice(0, 80), ts: Math.floor(Date.now() / 1000) };
+        jobs.unshift(job);
+        if (jobs.length > 20) jobs.length = 20;
+        renderJobs();
+        pollComfy(r.prompt_id, out, r.seed);
+      } catch (e) {
+        send.textContent = '失败';
+        out.innerHTML = '';
+        const tip = el('div', 'ct-empty err');
+        tip.textContent = e.message || String(e);
+        out.append(tip);
+        setTimeout(() => { send.disabled = false; send.textContent = '发送出图'; }, 1500);
+      }
+    };
+    const check = el('button', 'ct-btn', '检查节点');
+    check.onclick = async () => {
+      check.disabled = true; check.textContent = '检查中…'; check.title = '只比对节点清单，不会提交任务';
+      try {
+        const r = await jpost('/api/comfy/check', { id: w.id }, SLOW_REQ_TIMEOUT);
+        check.textContent = r.missing && r.missing.length ? '缺 ' + r.missing.length + ' 个节点' : '节点齐全';
+        check.title = (r.missing && r.missing.length) ? '缺少：' + r.missing.join('、') : '这台 ComfyUI 都有';
+      } catch (e) {
+        check.textContent = '检查失败';
+        check.title = String((e && e.message) || e);
+      }
+      check.disabled = false;
+    };
+    const del = el('button', 'ct-btn', '删除');
+    del.onclick = async () => {
+      if (!confirm('删除工作流「' + w.name + '」？只删本工具里的登记，不动你的原始文件。')) return;
+      await jpost('/api/comfy/del', { id: w.id }).catch(() => {});
+      row.remove();
+    };
+    row.append(send, check, del, out);
+    list.append(row);
+  }
+  body.append(list);
+  body.append(jobsWrap);
+  renderJobs();
+  const form = el('div', 'comfy-add');
+  form.append(el('div', 'ct-hint', '导入新工作流（ComfyUI 菜单「导出（API）」保存的 JSON 文件）：'));
+  const file = el('input', 'comfy-file');
+  file.type = 'file';
+  file.accept = '.json,application/json';
+  const path = el('input', 'ct-input');
+  path.placeholder = '或者填 JSON 文件的完整路径';
+  path.style.width = '100%';
+  const name = el('input', 'ct-input');
+  name.placeholder = '名字（留空用文件名）';
+  const fileHint = el('div', 'ct-hint');
+  const add = el('button', 'ct-btn', '导入工作流');
+  let picked = null;
+  file.onchange = async () => {
+    picked = null;
+    const f = file.files && file.files[0];
+    if (!f) { fileHint.textContent = ''; return; }
+    try {
+      picked = { json: await f.text(), name: f.name.replace(/\.json$/i, '') };
+      path.value = '';
+      name.placeholder = '名字（留空用文件名：' + picked.name + '）';
+      fileHint.textContent = '已选文件：' + f.name + '（点「导入工作流」提交）';
+    } catch (e) {
+      fileHint.textContent = '';
+      showToast('读文件失败：' + (e.message || e));
+    }
+  };
+  path.oninput = () => {
+    if (path.value.trim() && picked) {
+      picked = null;
+      file.value = '';
+      fileHint.textContent = '';
+      name.placeholder = '名字（留空用文件名）';
+    }
+  };
+  add.onclick = async () => {
+    const p = path.value.trim();
+    if (!p && !picked) { showToast('先选择 JSON 文件，或填文件完整路径'); return; }
+    add.disabled = true; add.textContent = '导入中…';
+    try {
+      await jpost('/api/comfy/add', {
+        path: p,
+        json: p ? '' : picked.json,
+        name: name.value.trim() || (p ? '' : picked.name),
+      });
+      openComfy(prompt.value);
+    } catch (e) {
+      add.textContent = '导入失败'; add.title = e.message || String(e);
+      showToast('导入失败：' + (e.message || e));
+      setTimeout(() => { add.disabled = false; add.textContent = '导入工作流'; }, 1500);
+    }
+  };
+  form.append(file, path, name, fileHint, add);
+  body.append(form);
+  if (!dlg.open) dlg.showModal();
+}
+
+async function fetchMissingImage(tile, rowid, item) {
+  if (tile.dataset.busy === '1') return;
+  tile.dataset.busy = '1';
+  tile.classList.add('loading');
+  tile.innerHTML = '';
+  tile.append(el('span', null, '正在尝试下载原图…'));
+  let r = null;
+  try {
+    r = await reqRaw('/api/media/fetch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rowid, idx: item.idx }),
+    }, 0, 60000);
+  } catch (e) {
+    r = { ok: false, reason: 'network', error: '请求监控服务失败：' + (e.message || e) };
+  }
+  tile.dataset.busy = '';
+  tile.classList.remove('loading');
+  if (r && r.ok && r.hash) {
+    item.hash = r.hash;
+    tile.classList.remove('msg-media-placeholder');
+    tile.title = item.name || '';
+    tile.innerHTML = '';
+    const im = el('img');
+    im.src = '/api/media/' + r.hash + '?thumb=1';
+    im.alt = item.name || '';
+    tile.append(im);
+    tile.onclick = () => previewImage(r.hash, item.name);
+    const mediaBox = tile.closest('.msg-media');
+    const hint = mediaBox ? mediaBox.querySelector('.msg-media-missing') : null;
+    if (hint) {
+      const left = mediaBox.querySelectorAll('.msg-media-placeholder').length;
+      if (left) hint.textContent = `${left} 张图片本机 QQ 尚未下载；点占位图可尝试下载原图，或在 QQ 里打开这条消息后自动补上`;
+      else hint.remove();
+    }
+    previewImage(r.hash, item.name);
+    return;
+  }
+  tile.innerHTML = '';
+  tile.append(el('span', null, '图片未缓存'), el('span', 'msg-media-hint', '点击重试'));
+  imageFetchFailed(item, r || {});
+}
+
+function imageFetchFailed(item, r) {
+  const dlg = document.getElementById('dialog');
+  document.getElementById('dialogTitle').textContent = '这张图暂时下载不了';
+  const body = document.getElementById('dialogBody');
+  body.innerHTML = '';
+  const box = el('div', 'imgfail');
+  box.append(el('p', null, r.error || '下载原图失败'));
+  const steps = el('ol', 'imgfail-steps');
+  steps.append(
+    el('li', null, '在 QQ 里打开这条消息所在的群，找到这条消息，点一下图片或「查看原图」，QQ 会把原图存到本机缓存。'),
+    el('li', null, '回到这里再点一次这张占位图（监控会先重查本地缓存），或者等下一轮自动回补。'),
+  );
+  box.append(steps);
+  const meta = [item.name, item.bytes ? humanBytes(item.bytes) : '',
+    item.width && item.height ? `${item.width}×${item.height}` : ''].filter(Boolean).join(' · ');
+  if (meta) box.append(el('div', 'ct-hint', meta));
+  body.append(box);
+  if (!dlg.open) dlg.showModal();
+}
+
+function previewImage(hash, name, title) {
+  const dlg = document.getElementById('dialog');
+  dlg.classList.add('imgview-dialog');
+  document.getElementById('dialogTitle').textContent = title || ('图片预览 · ' + (name || ''));
+  const body = document.getElementById('dialogBody');
+  body.innerHTML = '';
+  const wrap = el('div', 'imgview');
+  const bar = el('div', 'imgview-bar');
+  const mk = (text, tip) => { const b = el('button', 'ct-btn', text); b.type = 'button'; b.title = tip; return b; };
+  const btnOut = mk('− 缩小', '滚轮向下也能缩小');
+  const btnIn = mk('+ 放大', '滚轮向上也能放大');
+  const btnFit = mk('适应窗口', '完整显示整张图');
+  const btnOne = mk('1:1', '按原始像素显示');
+  const pct = el('span', 'imgview-pct', '');
+  bar.append(btnOut, btnIn, btnFit, btnOne, pct);
+  const stage = el('div', 'imgview-stage');
+  const img = el('img', 'imgview-img');
+  img.alt = name || '';
+  img.draggable = false;
+  stage.append(img);
+  wrap.append(bar, stage);
+  body.append(wrap);
+  if (!dlg.open) dlg.showModal();
+
+  const view = { s: 1, x: 0, y: 0, fit: 1, w: 0, h: 0 };
+  const apply = () => {
+    img.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.s})`;
+    pct.textContent = Math.round(view.s * 100) + '%';
+  };
+  const centerOn = (s) => {
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    view.s = Math.min(Math.max(s, 0.05), 16);
+    view.x = (sw - view.w * view.s) / 2;
+    view.y = (sh - view.h * view.s) / 2;
+    apply();
+  };
+  const fit = () => {
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    if (!sw || !sh || !view.w || !view.h) return;
+    view.fit = Math.min(Math.max(Math.min(sw / view.w, sh / view.h), 0.05), 1);
+    centerOn(view.fit);
+  };
+  const zoomAt = (cx, cy, factor) => {
+    const ns = Math.min(Math.max(view.s * factor, 0.05), 16);
+    if (ns === view.s) return;
+    const k = ns / view.s;
+    view.x = cx - (cx - view.x) * k;
+    view.y = cy - (cy - view.y) * k;
+    view.s = ns;
+    apply();
+  };
+  const center = () => [stage.clientWidth / 2, stage.clientHeight / 2];
+  btnOut.onclick = () => zoomAt(...center(), 1 / 1.25);
+  btnIn.onclick = () => zoomAt(...center(), 1.25);
+  btnFit.onclick = fit;
+  btnOne.onclick = () => centerOn(1);
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    zoomAt(e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
+  }, { passive: false });
+  let drag = null;
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    drag = { px: e.clientX, py: e.clientY, x: view.x, y: view.y };
+    stage.setPointerCapture(e.pointerId);
+    stage.classList.add('dragging');
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    view.x = drag.x + (e.clientX - drag.px);
+    view.y = drag.y + (e.clientY - drag.py);
+    apply();
+  });
+  const stopDrag = (e) => {
+    if (!drag) return;
+    drag = null;
+    stage.classList.remove('dragging');
+    try { stage.releasePointerCapture(e.pointerId); } catch (_) { /* 指针已释放 */ }
+  };
+  stage.addEventListener('pointerup', stopDrag);
+  stage.addEventListener('pointercancel', stopDrag);
+  stage.addEventListener('dblclick', (e) => {
+    const rect = stage.getBoundingClientRect();
+    if (Math.abs(view.s - view.fit) < 0.01) {
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top, (view.fit >= 0.99 ? 2 : 1) / view.s);
+    } else {
+      fit();
+    }
+  });
+  img.onload = () => {
+    view.w = img.naturalWidth || 1;
+    view.h = img.naturalHeight || 1;
+    fit();
+  };
+  img.onerror = () => {
+    stage.innerHTML = '';
+    stage.append(el('div', 'ct-empty', '原图加载失败'));
+  };
+  img.src = '/api/media/' + hash;
+  if (img.complete && img.naturalWidth) img.onload();
 }
 
 function renderAgentFiles(box) {
@@ -1965,14 +2747,24 @@ async function viewMcp() {
 const API_DOCS = [
   ['GET', '/api/status', '监控状态：最后轮询、落后秒数、今日精品、待打分、模型地址与密钥是否在'],
   ['GET', '/api/config', '当前监控配置全文'],
-  ['GET', '/api/groups', '监控群列表（含今日精品数、最后消息时间）'],
+  ['GET', '/api/groups', '全部群列表（含未读精品、最后消息时间）'],
   ['GET', '/api/groups_all', '全部群 + 近 90 天消息量'],
   ['GET', '/api/hits?group=0&days=7&min=75&q=&offset=0', '精品命中列表（群/天数/最低分/关键词/分页）'],
-  ['GET', '/api/stream?code=123456789&days=7&onlyHits=0&offset=0', '某个群的完整消息流'],
+  ['GET', '/api/new_hits?after=0&min=85', '比 after（hit rowid）更新的精品，轻量轮询用'],
+  ['GET', '/api/stream?group=123456789&days=7&onlyHits=0&offset=0', '某个群的完整消息流（参数是 group，不是 code）'],
   ['GET', '/api/context?code=123456789&ts=0', '某条消息前后约 20 分钟的上下文'],
+  ['GET', '/api/feedback_stats', '收藏 / 未读 / 有用 / 误报计数'],
+  ['GET', '/api/group_rules', '各监控群的单群覆盖与生效参数'],
   ['GET', '/api/logs', '最近 60 轮运行日志'],
   ['GET', '/api/funnel', '漏斗统计与最近 24 小时逐小时精品数'],
+  ['GET', '/api/report?kind=digest&hours=24', '报表：digest 摘要 / similar 相似聚类 / health 一键诊断'],
+  ['GET', '/api/media?days=30&limit=120', '图片墙索引（按时间去重后的图片清单）'],
+  ['GET', '/api/voice_stats', '语音转写统计'],
+  ['GET', '/api/providers', '模型供应商配置（密钥已脱敏）'],
+  ['GET', '/api/comfy', 'ComfyUI 出图服务器、工作流与最近任务'],
   ['GET', '/api/skills', '技能清单'],
+  ['GET', '/api/plugins', '已装插件清单'],
+  ['GET', '/api/dir?path=', '列本机目录（留空=用户主目录，只读不写）'],
   ['GET', '/api/disk', '可清理的中间件清单（加密库副本、快照目录）'],
   ['GET', '/api/cache', '缓存根目录、各类缓存实际路径与磁盘用量'],
 ];
@@ -1983,7 +2775,8 @@ async function viewApi() {
   const c = card('本机 API');
   c.append(el('div', 'ct-hint',
     `基地址 ${location.origin}，只监听 127.0.0.1、无鉴权，别把它映射到公网。`
-    + '另有 POST /api/agent（SSE 流式对话）、POST /api/config（保存配置）、POST /api/disk（删中间件）、POST /mcp（MCP JSON-RPC）。'));
+    + 'POST：/api/agent（SSE 流式对话）、/api/config（保存配置）、/api/msg_state（收藏/已读/反馈）、/api/read、'
+    + '/api/upload、/api/export、/api/backup、/api/comfy/{ping,node,check,send,status,del}、/api/media/resolve、/mcp（MCP JSON-RPC）等，详见 src/panel.py。'));
   const wrap = el('div', 'ct-table-wrap');
   const t = el('table', 'ct-table api-table');
   t.innerHTML = '<thead><tr><th>方法</th><th>路径</th><th>说明</th><th></th></tr></thead>';
@@ -1994,6 +2787,7 @@ async function viewApi() {
     const td = el('td');
     const btn = el('button', 'ct-btn', '试一下');
     const pre = el('pre', 'ct-code api-pre');
+    pre.style.display = 'none';
     const tr2 = el('tr');
     tr2.style.display = 'none';
     const td2 = el('td');
@@ -2042,6 +2836,7 @@ async function viewMedia() {
   bar.append(label('时间', days), scan);
   V.append(bar);
   const f = await jget('/api/media?days=' + (S.mediaDays || 30) + '&limit=120');
+  if (S.view !== 'media') return;
   V.append(el('div', 'ct-hint',
     `唯一 ${f.unique} 张 / 原始文件 ${f.files} 份 / 合计 ${humanBytes(f.bytes)}；`
     + `缩略图缓存 ${humanBytes(f.thumb_bytes)} / ${humanBytes(f.thumb_limit)}，超出自动淘汰最旧项。`
@@ -2053,10 +2848,12 @@ async function viewMedia() {
   }
   const grid = el('div', 'media-grid');
   const moreBox = el('div', 'more');
-  let shown = 8;
-  const drawMedia = () => {
-    grid.innerHTML = '';
-    for (const it of f.items.slice(0, shown)) {
+  let shown = 0;
+  const addImages = (count) => {
+    const end = Math.min(f.items.length, shown + count);
+    const frag = document.createDocumentFragment();
+    for (; shown < end; shown++) {
+      const it = f.items[shown];
       const img = el('img');
       img.loading = 'lazy';
       img.decoding = 'async';
@@ -2064,25 +2861,25 @@ async function viewMedia() {
       img.height = 150;
       img.src = '/api/media/' + it.hash + '?thumb=1';
       img.title = `${(it.bytes / 1024).toFixed(0)} KB · 出现 ${it.copies} 次 · ${fmtTime(it.mtime, true)}`;
-      img.onclick = () => {
-        document.getElementById('dialogTitle').textContent = `图片预览 · 出现 ${it.copies} 次 · ${(it.bytes / 1024).toFixed(0)} KB`;
-        const body = document.getElementById('dialogBody');
-        body.innerHTML = '';
-        const big = el('img', 'media-full');
-        big.src = '/api/media/' + it.hash;
-        body.append(big);
-        document.getElementById('dialog').showModal();
-      };
-      grid.append(img);
+      img.onclick = () => previewImage(it.hash, it.name,
+        `图片预览 · 出现 ${it.copies} 次 · ${(it.bytes / 1024).toFixed(0)} KB`);
+      frag.append(img);
     }
+    grid.append(frag);
+  };
+  // 增量追加：点「加载更多」只渲染新 8 张，已有图片不重建、不闪烁
+  const drawMore = () => {
+    addImages(8);
     moreBox.innerHTML = '';
     if (shown < f.items.length) {
       const more = el('button', 'ct-btn', `加载更多（还有 ${f.items.length - shown} 张）`);
-      more.onclick = () => { shown += 8; drawMedia(); };
+      more.onclick = drawMore;
       moreBox.append(more);
+    } else if (f.items.length > 8) {
+      moreBox.append(el('span', 'ct-hint', `已显示全部 ${f.items.length} 张`));
     }
   };
-  drawMedia();
+  drawMore();
   V.append(grid, moreBox);
 }
 
@@ -2936,14 +3733,16 @@ async function openSettings() {
   document.getElementById('settingsSave').disabled = true;
   renderSettingsNav();
   renderSettingsSection();
-  document.getElementById('settingsDialog').showModal();
+  const dlg = document.getElementById('settingsDialog');
+  if (!dlg.open) dlg.showModal();
 }
 
 /* ===== 对话框 ===== */
 function dialog(title, html) {
   document.getElementById('dialogTitle').textContent = title;
   document.getElementById('dialogBody').innerHTML = html;
-  document.getElementById('dialog').showModal();
+  const dlg = document.getElementById('dialog');
+  if (!dlg.open) dlg.showModal();
 }
 
 /* ===== 主流程 ===== */
@@ -3006,9 +3805,14 @@ async function boot() {
     S.status = status;
     renderChips();
   }).catch(() => {});
-  const [cfg, groups, plugins] = await Promise.all([
-    jget('/api/config'), jget('/api/groups').catch(() => []), jget('/api/plugins'),
+  // allSettled：三个请求里任何一个被本机回环吃掉，都不该连累另外两个
+  const settled = await Promise.allSettled([
+    jget('/api/config'), jget('/api/groups'), jget('/api/plugins'),
   ]);
+  const cfg = settled[0].status === 'fulfilled' ? settled[0].value : null;
+  const groups = settled[1].status === 'fulfilled' ? settled[1].value : S.groups;
+  const plugins = settled[2].status === 'fulfilled' ? settled[2].value : [];
+  if (!cfg) throw new Error('没拿到监控配置');
   S.cfg = cfg;
   S.min = cfg.score_min;
   S.groups = groups;
@@ -3041,7 +3845,7 @@ addEventListener('hashchange', () => {
 });
 document.getElementById('refreshBtn').onclick = boot;
 document.getElementById('settingsBtn').onclick = openSettings;
-document.getElementById('sessionSearch').oninput = renderSessions;
+document.getElementById('sessionSearch').oninput = () => renderSessions();
 
 function setSidebar(collapsed) {
   const sb = document.getElementById('sidebar');
@@ -3094,7 +3898,14 @@ if (SP.has('settings')) {
   addEventListener('load', openSettings);
 }
 document.querySelector('[data-close]').onclick = () => document.getElementById('dialog').close();
-boot();
+const mainDialog = document.getElementById('dialog');
+mainDialog.addEventListener('close', () => mainDialog.classList.remove('imgview-dialog'));
+/* boot 失败过一次就永远停在空白是原来最坑的地方：这里重试到成功为止 */
+(function bootTry(n) {
+  Promise.resolve().then(boot).catch(() => {
+    if (n < 20) setTimeout(() => bootTry(n + 1), 3000);
+  });
+})(0);
 setInterval(async () => {
   try {
     S.status = await jget('/api/status');
@@ -3110,3 +3921,5 @@ setInterval(async () => {
 }, 15000);
 setInterval(() => { refreshStream().catch(() => {}); }, 5000);
 setInterval(() => { pollNotifications().catch(() => {}); }, 12000);
+/* 丢连接由 reqRaw 的超时重试兜住。这里不要再调 paint()：反复重画会递增 hitGen/streamGen，
+   把已经到达的在途响应判成过期丢掉，页面反而永远空白。 */
