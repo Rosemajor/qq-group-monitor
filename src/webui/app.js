@@ -2,6 +2,8 @@
 const S = { view: 'hits', group: 0, days: 7, streamDays: 9999, min: 75, q: '', offset: 0, hitGen: 0, streamGen: 0, cfg: null, status: null, groups: [], groupsAll: [], groupsAllReady: false,
   hitFilters: { starred: false, unread: false, feedback: '' }, notifyAfter: localStorage.getItem('qqnotifyafter') || '0',
   notifyReady: localStorage.getItem('qqnotifyafter') !== null };
+/* 桌面壳里页面走 qqmon:// 自定义协议，location.origin 未必带 host，绝对地址统一用这个拼 */
+const APP_ORIGIN = location.protocol === 'qqmon:' ? 'qqmon://' + location.host : location.origin;
 const V = document.getElementById('view');
 const TB = document.getElementById('toolbar');
 const CH = document.getElementById('chips');
@@ -1564,7 +1566,7 @@ async function viewAgent() {
     ['清空当前会话', 'trash', agentClear],
     ['导出为 Markdown', 'export', agentExport],
     ['独立窗口打开', 'popup', () => window.open(
-      `${location.origin}/?theme=${document.documentElement.dataset.theme}&group=${S.group}#agent`,
+      `${APP_ORIGIN}/?theme=${document.documentElement.dataset.theme}&group=${S.group}#agent`,
       '_blank', 'width=1000,height=780')],
     ['新建会话', 'edit', agentNew],
   ]);
@@ -2691,20 +2693,8 @@ async function cacheDirDialog(target) {
 async function viewMcp() {
   TB.innerHTML = '';
   V.innerHTML = '';
-  const url = location.origin + '/mcp';
-  const c1 = card('MCP 服务（streamable HTTP，只读）');
-  const line = el('div', null);
-  line.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
-  line.append(el('code', null, url));
-  const copy = el('button', 'ct-btn', '复制接入配置');
-  copy.onclick = async () => {
-    await navigator.clipboard.writeText(JSON.stringify({ mcpServers: { 'qq-monitor': { url } } }, null, 2));
-    copy.textContent = '已复制';
-    setTimeout(() => { copy.textContent = '复制接入配置'; }, 1500);
-  };
-  line.append(copy);
-  c1.append(line);
-  c1.append(el('div', 'ct-hint', '给 Claude / Codex 等客户端：把上面按钮复制的 JSON 粘进它的 mcp 配置。工具只读监控库，不会写。'));
+  const c1 = card('MCP 工具（只读）');
+  c1.append(el('div', 'ct-hint', '桌面版不监听任何端口，没有可供外部客户端接入的 MCP 地址；下面这些工具供内置 CT-Agent 调用，只读监控库，不会写。'));
   const tools = el('div');
   tools.append(el('div', 'ct-hint', '工具列表加载中…'));
   c1.append(tools);
@@ -2772,9 +2762,9 @@ const API_DOCS = [
 async function viewApi() {
   TB.innerHTML = '';
   V.innerHTML = '';
-  const c = card('本机 API');
+  const c = card('本机 API（进程内路由）');
   c.append(el('div', 'ct-hint',
-    `基地址 ${location.origin}，只监听 127.0.0.1、无鉴权，别把它映射到公网。`
+    `基地址 ${APP_ORIGIN}，由桌面壳在进程内直接交给 src/panel.py 的路由处理，不监听任何端口、无鉴权、不对外暴露。`
     + 'POST：/api/agent（SSE 流式对话）、/api/config（保存配置）、/api/msg_state（收藏/已读/反馈）、/api/read、'
     + '/api/upload、/api/export、/api/backup、/api/comfy/{ping,node,check,send,status,del}、/api/media/resolve、/mcp（MCP JSON-RPC）等，详见 src/panel.py。'));
   const wrap = el('div', 'ct-table-wrap');

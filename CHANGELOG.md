@@ -3,6 +3,31 @@
 本发布包最初从内部版本 v1.7.0 复制而来，并在开源整理中做了去个人化改造；自 v1.2.0-oss 起持续同步内部版本的新功能（每次同步仍单独做去个人化适配）。
 以下记录里的性能数字均为作者机器实测，**只作量级参考，请自行复测**。
 
+## v1.3.0-oss（2026-12-17）
+
+同步内部版本 v1.12.0：去掉本地 HTTP 网页面板，改成「Python 引擎 + 原生桌面壳」的桌面应用。
+
+- **去掉 web 层**：新增 `src/desktop.py`（PySide6 QWebEngine 原生窗口「QQ 消息台」）。窗口用自定义协议 `qqmon://app/`
+  加载 `src/webui/`，所有 `/api`、`/mcp` 请求由桌面壳在进程内直接交给 `src/panel.py` 的 `local_request()` 处理，
+  **全程不监听任何端口**，也不再起 Chrome/Edge `--app` 窗口；本地端口层异常问题随之消失。
+- **`src/panel.py` 改为进程内路由**：删掉 `ThreadingHTTPServer`/`BaseHTTPRequestHandler`，新增 `LocalRequest` 与
+  `local_request(method, path, body, on_chunk, cancelled)`；JSON 错误体照常返回，非 JSON 的 4xx/5xx 按网络错误失败。
+- **流式对话（SSE）**：`POST /api/agent` 用自定义顺序 `QIODevice` 分块回写；点「停止」= 页面 `AbortController.abort()`
+  → 生成线程停止。
+- **原生体验**：alert/confirm/prompt 变原生对话框；`window.open` 开独立窗口；下载（含 blob:/data:）走系统「另存为」；
+  http/https/mailto 外链交系统浏览器；F5/刷新快捷键；`QLockFile` 单实例；桌面通知批准 `qqmon://` 权限 +
+  右下角原生小窗（12 秒自动消失，点击回主窗口）。
+- 前端 `src/webui/app.js`：新增 `APP_ORIGIN` 适配自定义协议；「独立窗口打开」改用绝对地址；
+  MCP/API 页文案改为进程内路由（HTTP `/mcp` 端点随端口一起取消，内置 CT-Agent 的四个只读工具保留）。
+- 入口脚本：`open-console.bat` 改为拉起监控 + `pythonw src\desktop.py`；删除 `run_panel.bat`（`work/panel_port.txt` 随之废弃）；
+  `src/stop_all.ps1` 改停桌面窗口（先优雅关窗再清残留）、监控与本仓库的 `QtWebEngineProcess.exe`；`close-console.bat` 同步文案。
+- 依赖与运行期文件：`requirements.txt` 新增 `PySide6>=6.8`；新增运行期目录 `work/webengine/`（storage/cache）
+  与 `work/desktop.log`（pythonw 下 stdout/stderr 重定向，> 2 MB 轮转 `.old`）。
+- 开源适配：桌面窗口不监听端口，原先「面板只绑 127.0.0.1」的安全说明改为进程内路由；无明文库时的中文提示、
+  `qq_root` 保存校验等开源专属分支保留不变。
+- 测试 86 → **92 项**（新增 `LocalRequestTests` 6 项：GET JSON 路由、静态首页/未知路由、坏 JSON 与缺 rowid 的 400、
+  空上传 400、405、SSE 分块与取消），全部离线通过。
+
 ## v1.2.1-oss（2026-12-17）
 
 同步内部版本 v1.11.1（启动清理健壮性 + 日志轮转）。

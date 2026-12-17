@@ -1790,5 +1790,85 @@ class MonitorStartupTests(unittest.TestCase):
         db.rollback.assert_called_once()
 
 
+class LocalRequestTests(unittest.TestCase):
+    """panel.local_request：桌面壳进程内路由（不经 socket）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_access = panel.ACCESS_LOG
+        panel.ACCESS_LOG = os.path.join(self.tmp.name, "access.log")
+
+    def tearDown(self):
+        panel.ACCESS_LOG = self.old_access
+        self.tmp.cleanup()
+
+    def test_get_json_route(self):
+        status, headers, body = panel.local_request("GET", "/api/skills")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        self.assertEqual(json.loads(body.decode("utf-8")), panel.SKILLS)
+
+    def test_static_index_and_unknown_route(self):
+        status, headers, body = panel.local_request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(b"app.js?v=", body)
+        self.assertNotIn(b"__V__", body)
+        status, headers, body = panel.local_request("GET", "/api/no_such_route")
+        self.assertEqual((status, body), (404, b"not found"))
+
+    def test_post_rejects_bad_json_and_missing_rowid(self):
+        status, _h, body = panel.local_request("POST", "/api/msg_state", b"{bad")
+        self.assertEqual(status, 400)
+        self.assertIn("不是合法 JSON", json.loads(body.decode("utf-8"))["error"])
+        status, _h, body = panel.local_request("POST", "/api/msg_state", b"{}")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "需要 rowid")
+
+    def test_post_upload_empty_file(self):
+        status, _h, body = panel.local_request("POST", "/api/upload?sid=s&name=a.txt", b"")
+        self.assertEqual(status, 400)
+        self.assertFalse(json.loads(body.decode("utf-8"))["ok"])
+
+    def test_unsupported_method_is_405(self):
+        status, _h, body = panel.local_request("PUT", "/api/skills")
+        self.assertEqual((status, body), (405, b"method not allowed"))
+
+    def test_sse_streams_chunks_and_stops_when_cancelled(self):
+        lines = ["data: one\n\n".encode("utf-8"), "data: two\n\n".encode("utf-8"),
+                 "data: [DONE]\n\n".encode("utf-8")]
+
+        def fake_stream(*_args, **_kwargs):
+            yield from lines
+
+        chunks = []
+        with mock.patch.object(panel, "agent_stream_tools", fake_stream):
+            status, headers, body = panel.local_request(
+                "POST", "/api/agent", json.dumps({"history": []}).encode("utf-8"),
+                on_chunk=chunks.append)
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/event-stream"))
+        self.assertEqual(chunks, lines)
+        self.assertEqual(body, b"".join(lines))
+
+        def fake_forever(*_args, **_kwargs):
+            for i in range(10):
+                yield f"data: {i}\n\n".encode("utf-8")
+
+        chunks = []
+        flag = {"cancelled": False}
+
+        def on_chunk(data):
+            chunks.append(data)
+            flag["cancelled"] = True
+
+        with mock.patch.object(panel, "agent_stream_tools", fake_forever):
+            _status, _h, body = panel.local_request(
+                "POST", "/api/agent", json.dumps({"history": []}).encode("utf-8"),
+                on_chunk=on_chunk, cancelled=lambda: flag["cancelled"])
+        self.assertEqual(chunks, [b"data: 0\n\n"])
+        self.assertEqual(body, b"data: 0\n\n")
+
+
 if __name__ == "__main__":
     unittest.main()

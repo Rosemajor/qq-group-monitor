@@ -1,11 +1,13 @@
-"""QQ 消息台后端：静态页 + 只读数据接口 + 配置读写。
+"""QQ 消息台本地路由：静态页 + 只读数据接口 + 配置读写。
 
 界面完全复用 CipherTalk 的语言：ct-kit.css 是从宿主 pluginUiKit.ts 原样抽出的 .ct-* 组件库，
-app.css 的令牌值取自 HeroUI 默认主题与宿主 main.css。默认端口固定 127.0.0.1:8833。
+app.css 的令牌值取自 HeroUI 默认主题与宿主 main.css。
 
-用法：PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe src/panel.py
+这里不监听任何端口：桌面壳 src/desktop.py 把 WebEngine 的 qqmon:// 请求在进程内交给
+local_request() 处理。
 """
 
+import io
 import json
 import os
 import re
@@ -16,7 +18,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,9 +31,6 @@ FUNNEL_TOTALS_FILE = os.path.join(WORK, "funnel_totals.json")
 ACCESS_LOG = os.path.join(WORK, "panel_access.log")
 FUNNEL_TOTALS_TTL = 6 * 3600
 FUNNEL_TOTALS_STALE = 24 * 3600
-PORT = int(os.environ.get("QQ_PANEL_PORT", "8817"))
-PORT_FILE = os.path.join(WORK, "panel_port.txt")
-PORT_TRIES = 10
 DAYS = {"1": 1, "3": 3, "7": 7, "30": 30, "9999": 9999}
 
 import comfy  # noqa: E402
@@ -1631,13 +1629,11 @@ def q_comfy(qs=None):
         db.close()
 
 
-class Handler(BaseHTTPRequestHandler):
-    # 保持 HTTP/1.0：改成 1.1 长连接后，大响应（app.js 139KB）写完后连接被半关，
-    # 浏览器报 ERR_CONNECTION_RESET，样式和脚本都加载不上。卡顿交给前端超时重试兜住。
-    protocol_version = "HTTP/1.0"
+class Router:
+    """全部路由逻辑，不关心传输层。
 
-    def log_message(self, *args):
-        pass
+    请求方提供 path / headers / rfile / wfile 与 send_response / send_header /
+    end_headers，具体实现见下方的 LocalRequest。"""
 
     def _access(self, line):
         """服务端自记访问日志：外部探测在这台机器上不可信，只能看服务端收到过什么。"""
@@ -2068,77 +2064,73 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(b"not found", "text/plain; charset=utf-8", 404)
 
 
-class PanelHTTPServer(ThreadingHTTPServer):
-    request_queue_size = 128
 
+class _Capture:
+    """假 wfile：把路由写出的响应字节收进内存；SSE 时每写一块就回调 on_chunk。"""
 
-def _self_check(port, tries=4):
-    """自己请求自己一次：本机有端口会 bind 成功却永远不 accept，光看端口通不通没用。"""
-    for _ in range(tries):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=1.5) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.4)
-    return False
+    def __init__(self, on_chunk=None, cancelled=None):
+        self.parts = []
+        self.on_chunk = on_chunk
+        self.cancelled = cancelled
 
+    def write(self, data):
+        if self.cancelled and self.cancelled():
+            raise BrokenPipeError("client gone")
+        if data:
+            chunk = bytes(data)
+            self.parts.append(chunk)
+            if self.on_chunk:
+                self.on_chunk(chunk)
+        return len(data)
 
-def main():
-    for path in (os.path.join(WEB, "index.html"), os.path.join(WEB, "app.js"),
-                 os.path.join(WEB, "app.css"), os.path.join(WEB, "ct-kit.css")):
-        if not os.path.exists(path):
-            print(f"缺前端文件：{path}")
-            return 1
-    if not os.path.exists(DB):
-        print(f"还没有 {DB}，先跑 export_history.bat 导出历史")
-    else:
-        conn = sqlite3.connect(DB)
-        try:
-            msg_media.ensure_schema(conn)
-            user_features.ensure_schema(conn)
-            voice_asr.ensure_schema(conn)
-        finally:
-            conn.close()
-    global PORT
-    port = PORT
-    try:
-        # 沿用上次的端口，否则每次换端口会让已打开的浏览器窗口指向失效地址
-        with open(PORT_FILE, encoding="utf-8") as handle:
-            last = int(handle.read().strip())
-        if last >= PORT:
-            port = last
-    except (OSError, ValueError):
+    def flush(self):
         pass
-    worker = None
-    for _ in range(PORT_TRIES):
-        try:
-            server = PanelHTTPServer(("127.0.0.1", port), Handler)
-        except OSError:
-            port += 1
-            continue
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        if _self_check(port):
-            break
-        server.shutdown()
-        server.server_close()
-        port += 1
-    else:
-        print(f"连续 {PORT_TRIES} 个端口都无法接收连接，先重启电脑或换一个端口段")
-        return 1
-    PORT = port
-    try:
-        with open(PORT_FILE, "w", encoding="utf-8") as handle:
-            handle.write(str(port))
-    except OSError:
+
+
+class LocalRequest(Router):
+    """不经 socket，把一次请求直接喂给 Router 的路由方法。"""
+
+    def __init__(self, method, path, body=b"", on_chunk=None, cancelled=None):
+        self.command = method
+        self.path = path
+        self.headers = {"Content-Length": str(len(body))}
+        self.rfile = io.BytesIO(body)
+        self.wfile = _Capture(on_chunk, cancelled)
+        self.status = 200
+        self.out_headers = []
+        self.close_connection = True
+
+    def send_response(self, code, message=None):
+        self.status = code
+
+    def send_header(self, key, value):
+        self.out_headers.append((key, value))
+
+    def end_headers(self):
         pass
-    print(f"QQ 消息台：http://127.0.0.1:{port}/  (Ctrl+C 关闭)", flush=True)
-    while worker.is_alive():
-        worker.join(1)
-    return 0
+
+
+def local_request(method, path, body=b"", on_chunk=None, cancelled=None):
+    """进程内处理一个请求，返回 (status, headers, body_bytes)。
+
+    桌面壳（desktop.py）用它承接 WebEngine 的 qqmon:// 请求，全程不发网络请求。"""
+    req = LocalRequest(method, path, body, on_chunk, cancelled)
+    try:
+        if method == "GET":
+            req.do_GET()
+        elif method == "POST":
+            req.do_POST()
+        else:
+            req._send(b"method not allowed", "text/plain; charset=utf-8", 405)
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # SSE 客户端断开
+    except Exception as exc:
+        if not req.wfile.parts:
+            req._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        else:
+            req.status = 500
+    return req.status, dict(req.out_headers), b"".join(req.wfile.parts)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    print("QQ 消息台现在是桌面应用：双击 open-console.bat（或运行 .venv\\Scripts\\python.exe src\\desktop.py），不再监听 HTTP 端口。")

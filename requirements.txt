@@ -4,3 +4,6 @@ psutil>=7.0
 
 # 语音转文字（可选：不装也能跑，语音卡片会提示模型缺失；本工具不会联网下载模型）
 faster-whisper>=1.2
+
+# 桌面壳（v1.3.0 起：PySide6 QWebEngine 原生窗口，取代本地 HTTP 网页面板）
+PySide6>=6.8
