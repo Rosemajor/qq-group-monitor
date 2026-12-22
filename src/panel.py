@@ -1764,6 +1764,18 @@ class Router:
             ext = os.path.splitext(path)[1].lower()
             ctype = "audio/amr" if ext == ".amr" else "audio/mpeg" if ext == ".mp3" else "audio/mp4" if ext == ".m4a" else "audio/wav"
             return self._file(path, ctype, "no-store")
+        if url.path == "/api/comfy/view":
+            fn = (qs.get("filename") or [""])[0].strip()
+            sub = (qs.get("subfolder") or [""])[0]
+            kind = (qs.get("type") or ["output"])[0] or "output"
+            if not fn or kind not in ("output", "temp"):
+                return self._send(b"bad request", "text/plain; charset=utf-8", 400)
+            try:
+                data, ctype = comfy.fetch_image(comfy_server(), fn, sub, kind)
+            except Exception as exc:
+                return self._send(f"取图失败：{exc}".encode("utf-8"),
+                                  "text/plain; charset=utf-8", 502)
+            return self._send(data, ctype)
         if url.path == "/api/export":
             try:
                 body, ctype, ext = q_export(qs)

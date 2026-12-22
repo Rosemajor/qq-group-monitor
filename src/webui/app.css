@@ -818,6 +818,7 @@ body {
 .comfy-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px;
   border: 1px solid var(--border); border-radius: 10px; background: var(--bg-secondary); }
 .comfy-row .ct-btn { margin-left: 4px; }
+.comfy-row .comfy-send { font-weight: 600; padding: 8px 20px; }
 .comfy-head { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; }
 .comfy-knobs { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; }
 .comfy-knob { display: flex; flex-direction: column; gap: 2px; flex: 1 1 84px; min-width: 0;

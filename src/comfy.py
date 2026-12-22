@@ -5,6 +5,7 @@
 """
 
 import json
+import mimetypes
 import os
 import random
 import re
@@ -21,7 +22,8 @@ DEFAULT_SERVER = "http://127.0.0.1:8188"
 # 常见的提示词节点类型；命中第一个就作为默认注入点
 TEXT_TYPES = ("CLIPTextEncode", "TextEncodeQwenImageEditPlus", "StringLiteral", "PromptNode")
 KNOB_LABELS = {"steps": "步数", "cfg": "CFG", "resolution": "画幅"}
-JOBS_MAX = 20
+JOBS_MAX = 10
+MAX_IMAGE_BYTES = 60 << 20
 
 
 def _schema_file():
@@ -458,7 +460,7 @@ def list_jobs():
             rows = json.load(handle)
     except (OSError, ValueError):
         return []
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    return ([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else [])[:JOBS_MAX]
 
 
 def clear_jobs():
@@ -490,6 +492,31 @@ def _image_list(server, outputs):
             images.append({"filename": fn, "subfolder": sf, "type": tp,
                            "url": _url(server, "/view?" + qs)})
     return images
+
+
+def fetch_image(server, filename, subfolder="", kind="output"):
+    """代取一张结果图，返回 (字节, Content-Type)。
+    桌面壳页面是安全本地协议，不能直接加载 http 的 ComfyUI 图片，统一经本机路由转发。"""
+    fn = (filename or "").strip()
+    if not fn:
+        raise ValueError("缺少 filename")
+    if kind not in ("output", "temp"):
+        raise ValueError("type 只能是 output 或 temp")
+    qs = urllib.parse.urlencode({"filename": fn, "subfolder": subfolder or "", "type": kind})
+    url = _url(server, "/view?" + qs)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            data = resp.read(MAX_IMAGE_BYTES + 1)
+            ctype = str(resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"ComfyUI 返回 {exc.code}（图可能已被清理）") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"连不上 {server}：{exc.reason}") from None
+    if len(data) > MAX_IMAGE_BYTES:
+        raise RuntimeError("图片太大（超过 60MB）")
+    if not ctype.startswith("image/"):
+        ctype = mimetypes.guess_type(fn)[0] or "application/octet-stream"
+    return data, ctype
 
 
 def _history_error(entry):

@@ -1944,6 +1944,13 @@ function applySession(s) {
 }
 
 /* ===== 一键送 ComfyUI 出图 ===== */
+function comfyViewUrl(im) {
+  const qs = new URLSearchParams({
+    filename: im.filename || '', subfolder: im.subfolder || '', type: im.type || 'output',
+  });
+  return '/api/comfy/view?' + qs.toString();
+}
+
 async function pollComfy(promptId, box, seed) {
   const token = (box.__poll = (box.__poll || 0) + 1);
   box.innerHTML = '';
@@ -1973,7 +1980,7 @@ async function pollComfy(promptId, box, seed) {
             a.href = im.url; a.target = '_blank'; a.rel = 'noopener';
             a.title = (im.type === 'output' ? '最终图' : '预览图') + ' · ' + im.filename + '（点击看大图）';
             const img = el('img');
-            img.src = im.url; img.loading = 'lazy'; img.alt = im.filename;
+            img.src = comfyViewUrl(im); img.loading = 'lazy'; img.alt = im.filename;
             a.append(img);
             grid.append(a);
           }
@@ -2083,7 +2090,7 @@ async function openComfy(text) {
   srv.append(pingBtn, editBtn);
   body.append(srv);
 
-  const jobs = (info.jobs || []).slice();
+  const jobs = (info.jobs || []).slice(0, 10);
   const jobsWrap = el('div', 'comfy-jobs');
   const renderJobs = () => {
     jobsWrap.innerHTML = '';
@@ -2122,7 +2129,7 @@ async function openComfy(text) {
   };
 
   if (!info.workflows.length) {
-    body.append(el('div', 'ct-empty', '还没有工作流。在下方填 ComfyUI 导出的 API 格式 JSON 文件路径，点「导入」。'));
+    body.append(el('div', 'ct-empty', '还没有工作流。在上面填 ComfyUI 导出的 API 格式 JSON 文件路径，点「导入工作流」。'));
   }
   const list = el('div', 'comfy-list');
   for (const w of info.workflows) {
@@ -2201,7 +2208,7 @@ async function openComfy(text) {
       row.append(knobsBox);
     }
     const out = el('div', 'comfy-result');
-    const send = el('button', 'ct-btn', '发送出图');
+    const send = el('button', 'ct-btn ct-btn-primary comfy-send', '发送出图');
     send.onclick = async () => {
       const txt = prompt.value.trim();
       if (!txt) { showToast('提示词是空的'); prompt.focus(); return; }
@@ -2234,7 +2241,7 @@ async function openComfy(text) {
         const job = r.job || { prompt_id: r.prompt_id, workflow: r.workflow || w.name, wf_id: w.id,
           seed: r.seed, text: txt.slice(0, 80), ts: Math.floor(Date.now() / 1000) };
         jobs.unshift(job);
-        if (jobs.length > 20) jobs.length = 20;
+        if (jobs.length > 10) jobs.length = 10;
         renderJobs();
         pollComfy(r.prompt_id, out, r.seed);
       } catch (e) {
@@ -2324,7 +2331,8 @@ async function openComfy(text) {
     }
   };
   form.append(file, path, name, fileHint, add);
-  body.append(form);
+  // 导入表单放服务行下面、工作流列表上面，不用滚到底
+  body.insertBefore(form, list);
   if (!dlg.open) dlg.showModal();
 }
 

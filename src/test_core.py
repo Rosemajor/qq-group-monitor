@@ -1747,16 +1747,44 @@ class ComfyTests(unittest.TestCase):
         for i in range(25):
             comfy.remember_job({"prompt_id": f"p{i}", "workflow": "wf", "seed": i})
         rows = comfy.list_jobs()
-        self.assertEqual(len(rows), 20)
-        self.assertEqual((rows[0]["prompt_id"], rows[-1]["prompt_id"]), ("p24", "p5"))
+        self.assertEqual(len(rows), 10)
+        self.assertEqual((rows[0]["prompt_id"], rows[-1]["prompt_id"]), ("p24", "p15"))
         self.assertTrue(all("ts" in r for r in rows))
         comfy.remember_job({"prompt_id": "p10", "workflow": "wf", "seed": 10})
         rows = comfy.list_jobs()
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 10)
         self.assertEqual(rows[0]["prompt_id"], "p10")
         self.assertEqual(sum(1 for r in rows if r["prompt_id"] == "p10"), 1)
         comfy.clear_jobs()
         self.assertEqual(comfy.list_jobs(), [])
+
+    def test_fetch_image_returns_bytes_and_type(self):
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        fake.read.return_value = b"\x89PNG\r\n"
+        fake.headers = {"Content-Type": "image/png; charset=binary"}
+        with mock.patch.object(comfy.urllib.request, "urlopen", return_value=fake) as opened:
+            data, ctype = comfy.fetch_image("http://h:8188/", "a b.png", "sub", "output")
+        self.assertEqual((data, ctype), (b"\x89PNG\r\n", "image/png"))
+        self.assertIn("/view?filename=a+b.png&subfolder=sub&type=output", opened.call_args[0][0])
+        with self.assertRaises(ValueError):
+            comfy.fetch_image("http://h:8188", "")
+        with self.assertRaises(ValueError):
+            comfy.fetch_image("http://h:8188", "a.png", "", "input")
+
+    def test_fetch_image_guesses_type_and_reports_errors(self):
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        fake.read.return_value = b"xx"
+        fake.headers = {}
+        with mock.patch.object(comfy.urllib.request, "urlopen", return_value=fake):
+            data, ctype = comfy.fetch_image("http://h:8188", "a.png")
+        self.assertEqual((data, ctype), (b"xx", "image/png"))
+        err = comfy.urllib.error.HTTPError("http://h:1/view", 404, "Not Found", {}, None)
+        with mock.patch.object(comfy.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                comfy.fetch_image("http://h:1", "a.png")
+        self.assertIn("404", str(ctx.exception))
 
     def test_ping_reports_online_and_version(self):
         fake = mock.MagicMock()
@@ -1944,6 +1972,21 @@ class LocalRequestTests(unittest.TestCase):
     def test_unsupported_method_is_405(self):
         status, _h, body = panel.local_request("PUT", "/api/skills")
         self.assertEqual((status, body), (405, b"method not allowed"))
+
+    def test_comfy_view_proxies_image_bytes(self):
+        with mock.patch.object(comfy, "fetch_image", return_value=(b"\x89PNGdata", "image/png")) as fetch:
+            status, headers, body = panel.local_request(
+                "GET", "/api/comfy/view?filename=a.png&subfolder=sub&type=output")
+        self.assertEqual((status, body), (200, b"\x89PNGdata"))
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(fetch.call_args[0][1:], ("a.png", "sub", "output"))
+        for bad in ("/api/comfy/view?filename=a.png&type=input", "/api/comfy/view?filename="):
+            status, _h, _b = panel.local_request("GET", bad)
+            self.assertEqual(status, 400)
+        with mock.patch.object(comfy, "fetch_image", side_effect=RuntimeError("gone")):
+            status, _h, body = panel.local_request("GET", "/api/comfy/view?filename=a.png")
+        self.assertEqual(status, 502)
+        self.assertIn("gone", body.decode("utf-8"))
 
     def test_sse_streams_chunks_and_stops_when_cancelled(self):
         lines = ["data: one\n\n".encode("utf-8"), "data: two\n\n".encode("utf-8"),
