@@ -853,5 +853,18 @@ body {
 .comfy-job-text { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; max-width: 100%; }
 .comfy-job .comfy-result { flex: 1 1 100%; }
-#dialog { max-height: calc(100vh - 48px); overflow-y: auto; }
+#dialog { max-height: calc(100vh - 48px); overflow: hidden; }
+#dialog[open] { display: flex; flex-direction: column; }
 #dialog:has(.comfy-prompt) { max-width: min(580px, calc(100vw - 48px)); }
+#dialogBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; outline: none; }
+/* 标题栏固定在顶部（DOM 放末尾靠 order 提到最前，不抢弹窗初始焦点），右上角带关闭钮 */
+.ct-dialog-head {
+  order: -1; flex: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: -24px -24px 12px; padding: 14px 14px 10px 24px;
+  background: var(--bg-primary); border-bottom: 1px solid var(--border-color);
+  border-radius: 20px 20px 0 0;
+}
+.ct-dialog-head .ct-dialog-title { margin: 0; flex: 1; min-width: 0; }
+.ct-dialog-x { width: 34px; height: 34px; min-width: 34px; flex: none; }
+.ct-dialog-x svg { width: 18px; height: 18px; }

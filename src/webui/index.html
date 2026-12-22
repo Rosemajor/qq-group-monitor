@@ -161,10 +161,16 @@ function assetRetry(el, url, isScript, n) {
 </div>
 
 <dialog class="ct-dialog" id="dialog">
-  <h3 class="ct-dialog-title" id="dialogTitle">提示</h3>
   <div id="dialogBody"></div>
   <div class="ct-dialog-actions">
     <button class="ct-btn" data-close>关闭</button>
+  </div>
+  <div class="ct-dialog-head">
+    <h3 class="ct-dialog-title" id="dialogTitle">提示</h3>
+    <button class="round-btn ct-dialog-x" data-close title="关闭" aria-label="关闭">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+           stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
   </div>
 </dialog>
 

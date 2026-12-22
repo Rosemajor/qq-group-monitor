@@ -2334,6 +2334,7 @@ async function openComfy(text) {
   // 导入表单放服务行下面、工作流列表上面，不用滚到底
   body.insertBefore(form, list);
   if (!dlg.open) dlg.showModal();
+  prompt.focus();
 }
 
 async function fetchMissingImage(tile, rowid, item) {
@@ -3920,7 +3921,7 @@ if (SP.has('settings')) {
   if (SET_SECTIONS.some(s => s[0] === SP.get('settings'))) setSection = SP.get('settings');
   addEventListener('load', openSettings);
 }
-document.querySelector('[data-close]').onclick = () => document.getElementById('dialog').close();
+document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => document.getElementById('dialog').close(); });
 const mainDialog = document.getElementById('dialog');
 mainDialog.addEventListener('close', () => mainDialog.classList.remove('imgview-dialog'));
 /* boot 失败过一次就永远停在空白是原来最坑的地方：这里重试到成功为止 */
