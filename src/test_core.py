@@ -4,13 +4,16 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import struct
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 from unittest import mock
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
@@ -19,8 +22,10 @@ import media_cache
 import model
 import monitor
 import msg_media
+import ocr_search
 import panel
 import poll_once
+import qq_paths
 import report_features
 import rules
 import snapshot
@@ -2022,6 +2027,2411 @@ class LocalRequestTests(unittest.TestCase):
                 on_chunk=on_chunk, cancelled=lambda: flag["cancelled"])
         self.assertEqual(chunks, [b"data: 0\n\n"])
         self.assertEqual(body, b"data: 0\n\n")
+
+
+class FakeResponse:
+    def __init__(self, payload, raw=None):
+        if raw is not None:
+            self._raw = raw
+        else:
+            self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _create_feature_db(path):
+    con = sqlite3.connect(path)
+    con.executescript("""
+    create table if not exists msg(rowid integer primary key, code integer, ts integer,
+        uid text, text text, extra text);
+    create table if not exists grp(code integer primary key, name text);
+    create table if not exists person(uid text primary key, uin integer, nick text);
+    create table if not exists media(hash text primary key, ext text, bytes integer,
+        copies integer, mtime integer, src text, md5 text, path text);
+    create table if not exists msg_media(rowid integer, idx integer, hash text,
+        kind text, ext text);
+    create table if not exists msg_voice(rowid integer primary key, md5 text, path text,
+        sha256 text, duration integer default 0, status text not null default 'pending',
+        text text not null default '', error text not null default '',
+        updated integer not null default 0);
+    """)
+    monitor.ensure_schema(con)
+    con.close()
+
+
+def _report_db():
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+    create table hit(rowid integer primary key, code integer, name text, ts integer,
+        who text, text text, score integer, why text, sig text);
+    create table user_msg_state(rowid integer primary key, is_read integer not null default 0,
+        manual_unread integer not null default 0, starred integer not null default 0,
+        tags text not null default '', note text not null default '',
+        feedback integer not null default 0, feedback_reason text not null default '',
+        updated integer not null default 0);
+    create table msg_voice(rowid integer primary key, md5 text, path text, sha256 text,
+        duration integer default 0, status text not null default 'pending',
+        text text not null default '', error text not null default '',
+        updated integer not null default 0);
+    create table msg(rowid integer primary key, code integer, ts integer);
+    """)
+    return con
+
+
+def _ocr_db():
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+    create table media(hash text primary key, ext text, bytes integer, copies integer,
+        mtime integer, src text, md5 text, path text);
+    create table msg_media(rowid integer, idx integer, hash text, kind text, ext text);
+    create table msg(rowid integer primary key, code integer, ts integer, uid text, text text);
+    create table grp(code integer primary key, name text);
+    create table person(uid text primary key, nick text);
+    """)
+    return con
+
+
+def _insert_hit(con, rowid, code, name, ts, who="甲", text="消息正文", score=80, why="理由"):
+    con.execute(
+        "insert into hit(rowid,code,name,ts,who,text,score,why,sig) values(?,?,?,?,?,?,?,?,?)",
+        (rowid, code, name, ts, who, text, score, why, ""))
+
+
+class FeatureBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = self.tmp.name
+        self.db_path = os.path.join(self.folder, "qqchat.sqlite")
+        self.cfg_path = os.path.join(self.folder, "config.json")
+        self._old = (panel.DB, panel.CFG, panel.WORK, panel.ACCESS_LOG,
+                     panel.AI_PROVIDERS, rules.WORK)
+        self._cons = []
+        panel.DB = self.db_path
+        panel.CFG = self.cfg_path
+        panel.WORK = self.folder
+        panel.ACCESS_LOG = os.path.join(self.folder, "panel_access.log")
+        panel.AI_PROVIDERS = os.path.join(self.folder, "ai_providers.json")
+        rules.WORK = self.folder
+
+    def tearDown(self):
+        for con in getattr(self, "_cons", []):
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+        (panel.DB, panel.CFG, panel.WORK, panel.ACCESS_LOG,
+         panel.AI_PROVIDERS, rules.WORK) = self._old
+        self.tmp.cleanup()
+
+    def make_db(self):
+        _create_feature_db(self.db_path)
+
+    def _write_cfg(self, cfg):
+        with open(self.cfg_path, "w", encoding="utf-8") as handle:
+            json.dump(cfg, handle, ensure_ascii=False)
+
+    def _open_db(self):
+        con = sqlite3.connect(self.db_path, timeout=30)
+        con.row_factory = sqlite3.Row
+        self._cons.append(con)
+        return con
+
+
+class SchemaMigrateTests(unittest.TestCase):
+    def _legacy_db(self):
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript("""
+        create table msg(rowid integer primary key, code integer, ts integer, uid text, text text);
+        create table hit(rowid integer primary key, code integer, name text, ts integer,
+            who text, text text, score integer, why text, sig text);
+        create table cand(rowid integer primary key, code integer, name text, ts integer,
+            uid text, who text, text text, sig text, judged integer default 0,
+            score integer, why text);
+        create virtual table hit_fts using fts5(text, why, content='hit',
+            content_rowid='rowid', tokenize='unicode61');
+        create virtual table cand_fts using fts5(text, why, content='cand',
+            content_rowid='rowid', tokenize='unicode61');
+        create trigger hit_fts_ai after insert on hit begin
+            insert into hit_fts(rowid,text,why) values(new.rowid,new.text,new.why);
+        end;
+        create trigger hit_fts_ad after delete on hit begin
+            insert into hit_fts(hit_fts,rowid,text,why) values('delete',old.rowid,old.text,old.why);
+        end;
+        create trigger hit_fts_au after update on hit begin
+            update hit_fts set text=new.text, why=new.why where rowid=old.rowid;
+        end;
+        create trigger cand_fts_ai after insert on cand begin
+            insert into cand_fts(rowid,text,why) values(new.rowid,new.text,new.why);
+        end;
+        create trigger cand_fts_ad after delete on cand begin
+            insert into cand_fts(cand_fts,rowid,text,why) values('delete',old.rowid,old.text,old.why);
+        end;
+        create trigger cand_fts_au after update on cand begin
+            update cand_fts set text=new.text, why=new.why where rowid=old.rowid;
+        end;
+        """)
+        return con
+
+    def test_broken_update_triggers_are_repaired_and_rebuilt(self):
+        con = self._legacy_db()
+        con.execute("insert into hit(rowid,code,name,ts,who,text,score,why,sig) "
+                    "values(1,123,'群A',100,'甲','旧正文','旧理由',80,'')")
+        con.execute("insert into cand(rowid,code,name,ts,uid,who,text,sig,judged) "
+                    "values(1,123,'群A',100,'u1','甲','候选旧文','',0)")
+        con.commit()
+        self.assertTrue(user_features._fts_broken_update_triggers(con))
+
+        user_features.ensure_schema(con)
+
+        self.assertFalse(user_features._fts_broken_update_triggers(con))
+        triggers = {r[0]: " ".join(str(r[1]).lower().split()) for r in con.execute(
+            "select name, sql from sqlite_master where type='trigger' "
+            "and name in ('hit_fts_au','cand_fts_au')").fetchall()}
+        self.assertNotIn("update hit_fts set", triggers["hit_fts_au"])
+        self.assertIn("insert into hit_fts(hit_fts,rowid,text,why) values('delete'", triggers["hit_fts_au"])
+        self.assertIn("insert into hit_fts(rowid,text,why) values(new.rowid,new.text,new.why)", triggers["hit_fts_au"])
+        self.assertNotIn("update cand_fts set", triggers["cand_fts_au"])
+        self.assertIn("insert into cand_fts(cand_fts,rowid,text,why) values('delete'", triggers["cand_fts_au"])
+
+        hit_rows = [r[0] for r in con.execute(
+            "select rowid from hit_fts where hit_fts match ?", ('"旧正文"',))]
+        self.assertEqual(hit_rows, [1])
+        cand_rows = [r[0] for r in con.execute(
+            "select rowid from cand_fts where cand_fts match ?", ('"候选旧文"',))]
+        self.assertEqual(cand_rows, [1])
+
+        con.execute("update hit set text='新正文', why='新理由' where rowid=1")
+        con.execute("update cand set text='候选新文', why='理由二' where rowid=1")
+        con.commit()
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from hit_fts where hit_fts match ?", ('"新正文"',))], [1])
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from hit_fts where hit_fts match ?", ('"旧正文"',))], [])
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from cand_fts where cand_fts match ?", ('"候选新文"',))], [1])
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from cand_fts where cand_fts match ?", ('"候选旧文"',))], [])
+
+    def test_hit_notify_creation_backfill_and_insert_only(self):
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript("""
+        create table msg(rowid integer primary key, code integer, ts integer, uid text, text text);
+        create table hit(rowid integer primary key, code integer, name text, ts integer,
+            who text, text text, score integer, why text, sig text);
+        create table cand(rowid integer primary key, code integer, name text, ts integer,
+            uid text, who text, text text, sig text, judged integer default 0,
+            score integer, why text);
+        insert into hit(rowid,code,name,ts,who,text,score,why,sig) values
+            (10,123,'群A',100,'甲','a',90,'w',''),(20,123,'群A',120,'乙','b',88,'w','');
+        """)
+        user_features.ensure_schema(con)
+        self.assertEqual([tuple(r) for r in con.execute(
+            "select seq,hit_rowid from hit_notify order by seq").fetchall()],
+            [(1, 10), (2, 20)])
+        self.assertEqual(con.execute("select created from hit_notify where hit_rowid=20").fetchone()[0], 120)
+
+        con.execute("insert into hit(rowid,code,name,ts,who,text,score,why,sig) "
+                    "values(5,123,'群A',90,'丙','c',95,'w','')")
+        con.commit()
+        self.assertEqual(con.execute("select seq from hit_notify where hit_rowid=5").fetchone()[0], 3)
+
+        con.execute("insert into hit(rowid,code,name,ts,who,text,score,why,sig) "
+                    "values(5,123,'群A',90,'丙','c2',92,'w','') "
+                    "on conflict(rowid) do update set score=excluded.score, "
+                    "why=excluded.why, text=excluded.text, sig=excluded.sig")
+        con.execute("update hit set score=91 where rowid=5")
+        con.commit()
+        self.assertEqual(con.execute("select count(*) from hit_notify").fetchone()[0], 3)
+        self.assertEqual(con.execute("select seq from hit_notify where hit_rowid=5").fetchone()[0], 3)
+
+        con.execute("insert into hit(rowid,code,name,ts,who,text,score,why,sig) "
+                    "values(7,123,'群A',130,'丁','d',86,'w','')")
+        con.commit()
+        self.assertEqual([tuple(r) for r in con.execute(
+            "select seq,hit_rowid from hit_notify order by seq").fetchall()],
+            [(1, 10), (2, 20), (3, 5), (4, 7)])
+
+        user_features.ensure_schema(con)
+        self.assertEqual(con.execute("select count(*) from hit_notify").fetchone()[0], 4)
+
+
+class ModelParseTests(unittest.TestCase):
+    def test_parse_valid_clamp_and_missing(self):
+        content = ('说明\n[{"i":1,"score":88,"why":"步骤清晰"},'
+                   '{"i":2,"score":130,"why":"' + "好" * 50 + '"}]')
+        out = model._parse(content, 2)
+        self.assertEqual(out[0], {"i": 1, "score": 88, "why": "步骤清晰"})
+        self.assertEqual(out[1]["score"], 100)
+        self.assertEqual(len(out[1]["why"]), 40)
+        self.assertEqual(model._parse('[{"i":1,"score":50,"why":"一般"}]', 3), [
+            {"i": 1, "score": 50, "why": "一般"},
+            {"i": 2, "score": 0, "why": "漏答", "missing": True},
+            {"i": 3, "score": 0, "why": "漏答", "missing": True}])
+        tricky = ('[{"i":5,"score":90},{"i":1,"score":"88","why":"ok"},'
+                  '{"i":0,"score":99},"bad",{"i":1,"score":77,"why":"后写覆盖"}]')
+        out = model._parse(tricky, 2)
+        self.assertEqual(out[0], {"i": 1, "score": 77, "why": "后写覆盖"})
+        self.assertTrue(out[1]["missing"])
+        self.assertEqual(model._parse('[{"i":1,"score":-5}]', 1)[0]["score"], 0)
+
+    def test_parse_errors(self):
+        cases = [("没有数组", "模型返回不是 JSON 数组"),
+                 ("[not json]", "模型返回的 JSON 无法解析"),
+                 ("[]", "模型返回的 JSON 不是非空数组"),
+                 ("[1,2,3]", "模型返回里没有可用的打分条目"),
+                 ('[{"i":2,"score":90}]', "模型返回里没有可用的打分条目"),
+                 ('[{"i":1,"score":"abc"}]', "模型返回里没有可用的打分条目"),
+                 ("", "模型返回不是 JSON 数组")]
+        for content, expected in cases:
+            with self.assertRaises(model.ParseError) as cm:
+                model._parse(content, 1)
+            self.assertEqual(str(cm.exception), expected)
+
+    def test_prompt_for(self):
+        self.assertEqual(model.prompt_for(None), model.PROMPT_HEAD)
+        self.assertEqual(model.prompt_for({}), model.PROMPT_HEAD)
+        self.assertEqual(model.prompt_for({"score_prompt": "   "}), model.PROMPT_HEAD)
+        self.assertEqual(model.prompt_for({"score_prompt": " CUSTOM {score why} "}),
+                         "CUSTOM {score why}")
+
+    def test_judge_request_body_and_meta(self):
+        payload = {"choices": [{"message": {"content": '[{"i":1,"score":91,"why":"好"}]'}}],
+                   "timings": {"t": 1}}
+        opener = mock.MagicMock()
+        opener.open.return_value = FakeResponse(payload)
+        text = "第一行\n第二行  " + "x" * 700
+        with mock.patch.object(model, "_opener", return_value=opener), \
+                mock.patch.object(model, "api_key", return_value="SECRET"), \
+                mock.patch.object(model, "BASE", "http://127.0.0.1:9/v1"), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}):
+            out, meta = model.judge([("群A", "甲", text)], timeout=33,
+                                    prompt="HEAD {score why}")
+        self.assertEqual(out, [{"i": 1, "score": 91, "why": "好"}])
+        self.assertEqual(meta, {"t": 1})
+        self.assertEqual(opener.open.call_count, 1)
+        req = opener.open.call_args[0][0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:9/v1/chat/completions")
+        self.assertEqual(req.get_method(), "POST")
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["authorization"], "Bearer SECRET")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["model"], "test-model")
+        self.assertEqual(body["temperature"], 0.0)
+        self.assertEqual(body["max_tokens"], 260)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(len(body["messages"]), 1)
+        content = body["messages"][0]["content"]
+        expected_line = "1. [群A] 甲: " + re.sub(r"\s+", " ", text)[:600]
+        self.assertEqual(content, "HEAD {score why}\n" + expected_line)
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 33)
+
+    def test_judge_default_prompt_usage_meta_and_parse_error(self):
+        opener = mock.MagicMock()
+        opener.open.return_value = FakeResponse({
+            "choices": [{"message": {"content": '[{"i":1,"score":60,"why":"平"}]'}}],
+            "usage": {"p": 1}})
+        with mock.patch.object(model, "_opener", return_value=opener), \
+                mock.patch.object(model, "api_key", return_value=""), \
+                mock.patch.object(model, "BASE", "http://127.0.0.1:9/v1"):
+            out, meta = model.judge([("群A", "甲", "文本")])
+        self.assertEqual(out[0]["score"], 60)
+        self.assertEqual(meta, {"p": 1})
+        req = opener.open.call_args[0][0]
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["model"], os.environ.get("LLAMA_MODEL", "local-model"))
+        self.assertTrue(body["messages"][0]["content"].startswith(model.PROMPT_HEAD + "\n1. "))
+
+        opener2 = mock.MagicMock()
+        opener2.open.return_value = FakeResponse(
+            {"choices": [{"message": {"content": "完全不是 JSON"}}]})
+        with mock.patch.object(model, "_opener", return_value=opener2), \
+                mock.patch.object(model, "api_key", return_value=""):
+            with self.assertRaises(model.ParseError):
+                model.judge([("群A", "甲", "文本")])
+
+
+class MonitorRetryTests(FeatureBase):
+    def _insert_cand(self, con, rowid, code=123, name="群A", ts=None, who="甲",
+                     text="正文", judged=0):
+        con.execute(
+            "insert into cand(rowid,code,name,ts,uid,who,text,sig,judged) "
+            "values(?,?,?,?,?,?,?,?,?)",
+            (rowid, code, name, ts or int(time.time()), f"u{rowid}", who, text, "", judged))
+
+    def test_parse_error_marks_failed_after_three_tries(self):
+        self.make_db()
+        con = self._open_db()
+        self._insert_cand(con, 1)
+        con.commit()
+        cfg = dict(rules.DEFAULT)
+        cfg["score_prompt"] = "CUSTOM {score why}"
+        notes = []
+        with mock.patch.object(model, "judge", side_effect=model.ParseError("坏 JSON")) as judge:
+            for attempt in (1, 2, 3):
+                calls, pending, ok, new_hits = monitor.judge_pending(con, cfg)
+                self.assertEqual((calls, new_hits, ok), (0, 0, False))
+                row = con.execute("select judged,tries,err from cand where rowid=1").fetchone()
+                self.assertEqual(row["tries"], attempt)
+                self.assertEqual(row["err"], "坏 JSON")
+                self.assertEqual(row["judged"], 0 if attempt < 3 else -1)
+                self.assertEqual(pending, 1 if attempt < 3 else 0)
+                self.assertEqual(judge.call_args.kwargs["prompt"], "CUSTOM {score why}")
+                notes.append(con.execute(
+                    "select note from runlog order by ts desc limit 1").fetchone()[0])
+                con.execute("delete from runlog")
+                con.commit()
+            self.assertEqual(len(notes), 3)
+            self.assertTrue(all(n.startswith("模型返回无法解析:坏 JSON") for n in notes))
+            calls, pending, ok, new_hits = monitor.judge_pending(con, cfg)
+            self.assertEqual((calls, pending, ok, new_hits), (0, 0, True, 0))
+            self.assertEqual(judge.call_count, 3)
+
+    def test_query_failure_does_not_consume_tries(self):
+        self.make_db()
+        con = self._open_db()
+        self._insert_cand(con, 2)
+        con.commit()
+        cfg = dict(rules.DEFAULT)
+        with mock.patch.object(model, "judge", side_effect=RuntimeError("connection down")):
+            calls, pending, ok, new_hits = monitor.judge_pending(con, cfg)
+        self.assertEqual((calls, pending, ok, new_hits), (0, 1, False, 0))
+        row = con.execute("select judged,tries,err from cand where rowid=2").fetchone()
+        self.assertEqual((row["judged"], row["tries"], row["err"]), (0, 0, ""))
+        note = con.execute("select note from runlog order by ts desc limit 1").fetchone()[0]
+        self.assertTrue(note.startswith("模型不可用:connection down"))
+
+    def test_missing_retry_hit_upsert_and_group_score_min(self):
+        self.make_db()
+        con = self._open_db()
+        now = int(time.time())
+        self._insert_cand(con, 10, ts=now - 100, who="甲", text="旧教程")
+        self._insert_cand(con, 11, ts=now - 90, who="乙", text="漏答消息")
+        self._insert_cand(con, 12, code=456, name="群B", ts=now - 80, who="丙", text="分组未过线")
+        _insert_hit(con, 10, 123, "群A", now - 100, who="甲", text="旧教程", score=70, why="旧标签")
+        con.commit()
+        cfg = dict(rules.DEFAULT)
+        cfg["batch"] = 20
+        cfg["group_rules"] = {"456": {"score_min": 92}}
+        first = ([{"i": 1, "score": 90, "why": "不错"},
+                  {"i": 2, "score": 0, "why": "漏答", "missing": True},
+                  {"i": 3, "score": 80, "why": "新理由"}], {"t": 1})
+        with mock.patch.object(model, "judge", return_value=first) as judge:
+            calls, pending, ok, new_hits = monitor.judge_pending(con, cfg, max_calls=1)
+        self.assertEqual((calls, pending, ok, new_hits), (1, 1, True, 1))
+        self.assertEqual(judge.call_args[0][0], [
+            ("群B", "丙", "分组未过线"), ("群A", "乙", "漏答消息"), ("群A", "甲", "旧教程")])
+        r12 = con.execute("select judged,score,why from cand where rowid=12").fetchone()
+        self.assertEqual((r12["judged"], r12["score"], r12["why"]), (1, 90, "不错"))
+        self.assertIsNone(con.execute("select 1 from hit where rowid=12").fetchone())
+        r11 = con.execute("select judged,tries,err from cand where rowid=11").fetchone()
+        self.assertEqual(r11["judged"], 0)
+        self.assertEqual(r11["tries"], 1)
+        self.assertEqual(r11["err"], "模型漏答或条目格式不对")
+        hit10 = con.execute("select score,why,text from hit where rowid=10").fetchone()
+        self.assertEqual((hit10["score"], hit10["why"], hit10["text"]), (80, "新理由", "旧教程"))
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from hit_fts where hit_fts match ?", ('"新理由"',))], [10])
+        self.assertEqual([r[0] for r in con.execute(
+            "select rowid from hit_fts where hit_fts match ?", ('"旧标签"',))], [])
+
+        second = ([{"i": 1, "score": 70, "why": "重试成功"}], {})
+        with mock.patch.object(model, "judge", return_value=second) as judge2:
+            calls, pending, ok, new_hits = monitor.judge_pending(con, cfg, max_calls=1)
+        self.assertEqual((calls, pending, ok, new_hits), (1, 0, True, 1))
+        self.assertEqual(judge2.call_args[0][0], [("群A", "乙", "漏答消息")])
+        r11 = con.execute("select judged,score,why,err from cand where rowid=11").fetchone()
+        self.assertEqual((r11["judged"], r11["score"], r11["why"], r11["err"]), (1, 70, "重试成功", ""))
+        self.assertEqual(con.execute("select score from hit where rowid=11").fetchone()[0], 70)
+
+        with mock.patch.object(model, "judge") as judge3:
+            self.assertEqual(monitor.judge_pending(con, cfg), (0, 0, True, 0))
+        judge3.assert_not_called()
+
+
+class FilterMemoryTests(unittest.TestCase):
+    def test_same_filter_remembers_repeats_across_cfg_reload(self):
+        long_text = ("这是一条用于验证跨轮重复过滤记忆仍然保留的长文本教程内容，"
+                     "确保自身长度明确超过四十个字符的限制。")
+        f = rules.Filter(dict(rules.DEFAULT))
+        self.assertTrue(f.pick(123, "群A", 1000, "甲", long_text))
+        self.assertTrue(f.pick(123, "群A", 1010, "甲", long_text))
+        f.cfg = dict(rules.DEFAULT)
+        self.assertIsNone(f.pick(123, "群A", 1020, "甲", long_text))
+        self.assertTrue(rules.Filter(dict(rules.DEFAULT)).pick(123, "群A", 1000, "甲", long_text))
+        f.cfg = dict(rules.DEFAULT)
+        f.cfg["group_rules"] = {"123": {"repeat_window": 0}}
+        self.assertTrue(f.pick(123, "群A", 1030, "甲", long_text))
+
+
+
+
+class PanelQueriesTests(FeatureBase):
+    def _qs(self, **extra):
+        qs = {"days": ["7"], "min": ["0"]}
+        qs.update({k: [str(v)] for k, v in extra.items()})
+        return qs
+
+    def test_hits_advanced_filters(self):
+        self.make_db()
+        now = int(time.time())
+        day_ts = now - 100
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", day_ts, who="张三",
+                    text="部署教程 alpha", score=90, why="步骤")
+        _insert_hit(con, 2, 123, "群A", day_ts + 60, who="李四",
+                    text="闲聊 beta", score=70, why="无")
+        _insert_hit(con, 3, 456, "群B", day_ts + 86400, who="张三",
+                    text="其他 gamma", score=95, why="有步骤")
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(1,123,?,'u1','部署教程 alpha')",
+                    (day_ts,))
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(2,123,?,'u2','闲聊 beta')",
+                    (day_ts + 60,))
+        con.execute("insert into cand(rowid,code,name,ts,uid,who,text,sig) "
+                    "values(1,123,'群A',?,'u1','张三','部署教程 alpha','')", (day_ts,))
+        con.execute("insert into person(uid,uin,nick) values('u1',999,'小王')")
+        user_features.ensure_schema(con)
+        user_features.update_state(con, 1, {"is_read": False, "starred": True,
+                                            "tags": "教程,重点",
+                                            "note": "值得看", "feedback": 1})
+        user_features.update_state(con, 2, {"is_read": True, "feedback": -1})
+        con.commit()
+        con.close()
+
+        def ids(**extra):
+            return [r["rowid"] for r in panel.q_hits(self._qs(**extra))]
+
+        self.assertEqual(ids(), ["3", "2", "1"])
+        self.assertEqual(ids(starred=1), ["1"])
+        self.assertEqual(ids(unread=1), ["3", "1"])
+        self.assertEqual(ids(tag="重点"), ["1"])
+        self.assertEqual(ids(tag="不存"), [])
+        self.assertEqual(ids(feedback=1), ["1"])
+        self.assertEqual(ids(feedback=-1), ["2"])
+        self.assertEqual(ids(feedback=0), ["3", "2", "1"])
+        self.assertEqual(ids(who="张"), ["3", "1"])
+        self.assertEqual(ids(who="李"), ["2"])
+        self.assertEqual(ids(note="值得"), ["1"])
+        self.assertEqual(ids(group=123), ["2", "1"])
+        self.assertEqual(ids(min=80), ["3", "1"])
+
+        day_str = time.strftime("%Y-%m-%d", time.localtime(day_ts))
+        next_str = time.strftime("%Y-%m-%d", time.localtime(day_ts + 86400))
+        self.assertEqual(ids(date_from=day_str, date_to=day_str), ["2", "1"])
+        self.assertEqual(ids(date_from=next_str, date_to=next_str), ["3"])
+        self.assertEqual(ids(date_from=day_str, date_to=next_str), ["3", "2", "1"])
+        self.assertEqual(ids(date_from="2026-99-99", date_to="bad"), ["3", "2", "1"])
+
+        row = panel.q_hits(self._qs(starred=1))[0]
+        self.assertEqual((row["starred"], row["is_read"], row["manual_unread"],
+                          row["tags"], row["note"], row["feedback"]), (1, 0, 1, "教程,重点", "值得看", 1))
+        self.assertEqual(row["uin"], 999)
+        plain = panel.q_hits(self._qs(min=95))[0]
+        self.assertEqual((plain["rowid"], plain["starred"], plain["tags"], plain["note"]),
+                         ("3", 0, "", ""))
+
+    def test_hits_keyset_pagination_after_auto_mark_read(self):
+        self.make_db()
+        base = int(time.time()) - 1000
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", base + 100, text="最新", score=80)
+        _insert_hit(con, 2, 123, "群A", base + 200, text="同秒一", score=80)
+        _insert_hit(con, 3, 123, "群A", base + 200, text="同秒二", score=80)
+        _insert_hit(con, 4, 123, "群A", base + 300, text="最早", score=80)
+        con.commit()
+        first = panel.q_hits(self._qs(min=50, unread=1))
+        self.assertEqual([r["rowid"] for r in first], ["4", "3", "2", "1"])
+        self.assertEqual(sorted(user_features.mark_read(con, [4, 3])), [3, 4])
+        con.close()
+        page2 = panel.q_hits(self._qs(min=50, unread=1, before_ts=base + 200, before_rowid=3))
+        self.assertEqual([r["rowid"] for r in page2], ["2", "1"])
+        same_ts_only = panel.q_hits(self._qs(min=50, unread=1, before_ts=base + 200))
+        self.assertEqual([r["rowid"] for r in same_ts_only], ["1"])
+        offset_page = panel.q_hits(self._qs(min=50, offset=2))
+        self.assertEqual([r["rowid"] for r in offset_page], ["2", "1"])
+
+    def test_hits_keyword_matches_ocr_text_only_when_ok(self):
+        self.make_db()
+        now = int(time.time())
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", now - 100, text="普通文字", score=80)
+        _insert_hit(con, 2, 123, "群A", now - 90, text="另一条", score=85)
+        con.execute("insert into media(hash,ext,bytes,mtime,path) values(?,?,?,?,?)",
+                    ("a" * 32, ".jpg", 10, now, ""))
+        con.execute("insert into media(hash,ext,bytes,mtime,path) values(?,?,?,?,?)",
+                    ("b" * 32, ".jpg", 10, now, ""))
+        con.execute("insert into msg_media(rowid,idx,hash,kind,ext) values(1,0,?,'image','.jpg')",
+                    ("a" * 32,))
+        con.execute("insert into msg_media(rowid,idx,hash,kind,ext) values(2,0,?,'image','.jpg')",
+                    ("b" * 32,))
+        ocr_search.ensure_schema(con)
+        con.execute("insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+                    ("a" * 32, "发票但失败", "error", "umi-ocr", now))
+        con.execute("insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+                    ("b" * 32, "发票识别内容", "ok", "umi-ocr", now))
+        con.commit()
+        con.close()
+        self.assertEqual([r["rowid"] for r in panel.q_hits(self._qs(q="发票"))], ["2"])
+        self.assertEqual([r["rowid"] for r in panel.q_hits(self._qs(q="普通"))], ["1"])
+        con = self._open_db()
+        con.execute("drop table media_ocr")
+        con.commit()
+        con.close()
+        self.assertEqual(panel.q_hits(self._qs(q="发票")), [])
+
+    def test_new_hits_seq_cursor_baseline_groups_and_legacy(self):
+        self.make_db()
+        now = int(time.time())
+        con = self._open_db()
+        _insert_hit(con, 10, 123, "群A", now - 100, score=90)
+        _insert_hit(con, 20, 123, "群A", now - 90, score=90)
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(5,123,?,'u1','x')",
+                    (now - 80,))
+        con.commit()
+        con.close()
+        first = panel.q_new_hits({})
+        self.assertEqual([(r["seq"], r["rowid"]) for r in first], [(1, "10"), (2, "20")])
+        self.assertEqual(first[0]["is_read"], 0)
+
+        con = self._open_db()
+        _insert_hit(con, 5, 123, "群A", now - 80, score=92)
+        _insert_hit(con, 30, 123, "群A", now - 70, score=40)
+        _insert_hit(con, 25, 456, "群B", now - 60, score=95)
+        user_features.update_state(con, 5, {"starred": True})
+        con.commit()
+        con.close()
+        rows = panel.q_new_hits({"after": ["2"], "min": ["85"]})
+        self.assertEqual([(r["seq"], r["rowid"]) for r in rows], [(3, "5"), (5, "25")])
+        self.assertEqual(rows[0]["starred"], 1)
+        self.assertEqual(rows[1]["code"], 456)
+        grouped = panel.q_new_hits({"after": ["2"], "min": ["85"], "groups": ["456"]})
+        self.assertEqual([r["rowid"] for r in grouped], ["25"])
+        self.assertEqual(panel.q_new_hits({"baseline": ["1"]}), [{"seq": 5, "baseline": True}])
+        self.assertEqual(panel.q_new_hits({"after": ["5"], "min": ["85"]}), [])
+
+        legacy_path = os.path.join(self.folder, "legacy.sqlite")
+        legacy = sqlite3.connect(legacy_path)
+        legacy.executescript("""
+        create table hit(rowid integer primary key, code integer, name text, ts integer,
+            who text, text text, score integer, why text, sig text);
+        create table user_msg_state(rowid integer primary key, is_read integer default 0,
+            manual_unread integer default 0, starred integer default 0, tags text default '',
+            note text default '', feedback integer default 0, feedback_reason text default '',
+            updated integer default 0);
+        create table msg_voice(rowid integer primary key, md5 text, path text,
+            duration integer default 0, status text default '', text text default '',
+            error text default '', updated integer default 0);
+        insert into hit values
+            (10,123,'群A',100,'甲','a',90,'w',''),(20,123,'群A',110,'乙','b',90,'w',''),
+            (5,123,'群A',90,'丙','c',95,'w','');
+        """)
+        legacy.commit()
+        legacy.close()
+        with mock.patch.object(panel, "DB", legacy_path):
+            rows = panel.q_new_hits({"after": ["10"], "min": ["85"]})
+            self.assertEqual([(r["seq"], r["rowid"]) for r in rows], [(20, "20")])
+            self.assertEqual(panel.q_new_hits({"baseline": ["1"]}), [{"seq": 20, "baseline": True}])
+
+    def test_topic_query_defaults_filters_rows_and_route(self):
+        self.make_db()
+        now = int(time.time())
+        user_features_conn = self._open_db()
+        _insert_hit(user_features_conn, 1, 123, "群A", now - 500,
+                    text="部署教程 A", score=80, why="步骤")
+        _insert_hit(user_features_conn, 2, 456, "群B", now - 7200,
+                    text="部署实战 B", score=90, why="实测")
+        _insert_hit(user_features_conn, 3, 456, "群B", now - 500,
+                    text="部署低分 C", score=60, why="步骤")
+        _insert_hit(user_features_conn, 4, 456, "群B", now - 500,
+                    text="闲聊 D", score=95, why="无")
+        _insert_hit(user_features_conn, 5, 456, "群B", now - 4 * 86400,
+                    text="部署很旧 E", score=95, why="旧")
+        user_features_conn.commit()
+        user_features_conn.close()
+        self._write_cfg({"topics": [
+            {"name": "AI部署", "keywords": ["部署", "教程"], "groups": [],
+             "min_score": 70, "days": 3},
+            {"name": "pure", "keywords": [], "groups": [123], "min_score": 0, "days": 1},
+        ]})
+        res = panel.q_topic({"name": ["AI部署"]})
+        self.assertEqual(res["hours"], 72)
+        self.assertEqual(res["topic"]["name"], "AI部署")
+        self.assertEqual([r["rowid"] for r in res["rows"]], ["2", "1"])
+        self.assertEqual(res["count"], 2)
+        self.assertIn("共 2 条精品，涉及 2 个群", res["markdown"])
+        self.assertIn("筛选条件：最低分 70；关键词 部署 / 教程", res["markdown"])
+
+        res1 = panel.q_topic({"name": ["AI部署"], "hours": ["1"]})
+        self.assertEqual(res1["hours"], 1)
+        self.assertEqual(res1["count"], 1)
+        self.assertEqual(res1["rows"][0]["rowid"], "1")
+
+        res_all = panel.q_topic({"name": ["AI部署"], "hours": ["9999"]})
+        self.assertEqual(res_all["hours"], 720)
+        self.assertEqual([r["rowid"] for r in res_all["rows"]], ["5", "2", "1"])
+
+        pure = panel.q_topic({"name": ["pure"]})
+        self.assertEqual(pure["hours"], 24)
+        self.assertEqual(pure["count"], 1)
+        self.assertIn("共 1 条精品，涉及 1 个群", pure["markdown"])
+        self.assertIn("筛选条件：限定 1 个群", pure["markdown"])
+        self.assertTrue(pure["rows"][0]["rowid"] == "1")
+        self.assertEqual(pure["rows"][0]["starred"], 0)
+
+        with self.assertRaises(ValueError) as cm:
+            panel.q_topic({"name": ["没有"]})
+        self.assertIn("没有这个专题：没有", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            panel.q_topic({})
+        self.assertIn("没有这个专题：(空)", str(cm.exception))
+        status, _h, body = panel.local_request("GET", "/api/topic?name=missing")
+        self.assertEqual(status, 500)
+        self.assertIn("ValueError: 没有这个专题：missing", json.loads(body.decode("utf-8"))["error"])
+        status, _h, body = panel.local_request("GET", "/api/topic?name=" + quote("AI部署") + "&hours=1")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual((data["hours"], data["count"]), (1, 1))
+
+    def test_report_digest_route_and_hits_route(self):
+        self.make_db()
+        now = int(time.time())
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", now - 60, text="第一条 关于部署的详细步骤分享", score=90, why="步骤")
+        _insert_hit(con, 2, 456, "群B", now - 30, text="第二条 关于部署的详细步骤分享", score=88, why="实测")
+        con.commit()
+        con.close()
+        status, _h, body = panel.local_request("GET", "/api/report?kind=digest&hours=24")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["count"], 2)
+        self.assertIn("按群汇总", data["markdown"])
+        self.assertIn("# QQ 群精品消息日报（近 24 小时）", data["markdown"])
+        status, _h, body = panel.local_request("GET", "/api/report?kind=similar&days=7")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual((data["scanned"], data["threshold"]), (2, 0.72))
+        status, _h, body = panel.local_request("GET", "/api/hits?days=7&min=0")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["rowid"] for r in json.loads(body.decode("utf-8"))], ["2", "1"])
+
+    def test_export_routes_csv_md_and_invalid_format(self):
+        self.make_db()
+        now = int(time.time())
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", now - 60, text="=SUM(A1) 公式注入教程",
+                    score=90, why="步骤")
+        con.execute("insert into user_msg_state(rowid,starred,note) values(1,1,'备注一')")
+        con.commit()
+        con.close()
+        status, headers, body = panel.local_request("GET", "/api/export?fmt=csv")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/csv"))
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertIn(".csv", headers["Content-Disposition"])
+        self.assertTrue(body.startswith(b"\xef\xbb\xbf"))
+        text = body.decode("utf-8-sig")
+        self.assertIn("rowid,time,code,name,who,score,text,why,sig,starred,is_read,tags,note,feedback", text)
+        self.assertIn("'=SUM(A1) 公式注入教程", text)
+        self.assertIn("备注一", text)
+        status, headers, body = panel.local_request("GET", "/api/export?fmt=md&rowids=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/markdown"))
+        text = body.decode("utf-8")
+        self.assertFalse(body.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(text.startswith("# QQ 精品消息导出"))
+        self.assertIn("备注：备注一", text)
+        status, _h, body = panel.local_request("GET", "/api/export?fmt=xml")
+        self.assertEqual(status, 500)
+        self.assertIn("导出格式只支持 csv/json/md", json.loads(body.decode("utf-8"))["error"])
+
+
+class BatchStateTests(unittest.TestCase):
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.con.row_factory = sqlite3.Row
+        self.con.executescript("""
+        create table msg(rowid integer primary key, code integer, ts integer, uid text, text text);
+        create table hit(rowid integer primary key, code integer, name text, ts integer,
+            who text, text text, score integer, why text, sig text);
+        create table cand(rowid integer primary key, code integer, name text, ts integer,
+            uid text, who text, text text, sig text, judged integer default 0,
+            score integer, why text);
+        insert into msg(rowid,code,ts,uid,text) values(1,123,100,'u1','a'),
+            (2,123,100,'u2','b'),(3,123,100,'u3','c');
+        """)
+        user_features.ensure_schema(self.con)
+
+    def tearDown(self):
+        self.con.close()
+
+    def test_batch_update_fields_tags_and_missing_rows(self):
+        db = self.con
+        states = user_features.batch_update_state(
+            db, [1, 2, "1", "x", -1, 0],
+            {"starred": True, "is_read": True, "feedback": 5, "note": "批量",
+             "tags_add": ["教程", "重点"], "bogus": "ignored"})
+        self.assertEqual([s["rowid"] for s in states], ["1", "2"])
+        first = states[0]
+        self.assertEqual((first["starred"], first["is_read"], first["manual_unread"],
+                          first["feedback"], first["note"], first["tags"]),
+                         (1, 1, 0, 1, "批量", "教程,重点"))
+
+        states = user_features.batch_update_state(
+            db, [1], {"tags_add": " 补充，重点; 标签\n补充 "})
+        self.assertEqual(states[0]["tags"], "教程,重点,补充,标签")
+        states = user_features.batch_update_state(db, [1], {"tags_remove": "教程，不存在"})
+        self.assertEqual(states[0]["tags"], "重点,补充,标签")
+        states = user_features.batch_update_state(db, [1], {"is_read": False})
+        self.assertEqual((states[0]["is_read"], states[0]["manual_unread"]), (0, 1))
+        self.assertEqual(states[0]["tags"], "重点,补充,标签")
+        states = user_features.batch_update_state(db, [1], {"tags_remove": ["重点", "补充", "标签"]})
+        self.assertEqual(states[0]["tags"], "")
+        states = user_features.batch_update_state(db, [1], {"feedback": -9})
+        self.assertEqual(states[0]["feedback"], -1)
+        states = user_features.batch_update_state(db, [1], {"feedback": "abc"})
+        self.assertEqual(states[0]["feedback"], 0)
+        states = user_features.batch_update_state(db, [1], {"note": "x" * 4500})
+        self.assertEqual(len(states[0]["note"]), 4000)
+
+        self.assertEqual([s["rowid"] for s in user_features.batch_update_state(
+            db, [999, 1], {"starred": True})], ["1"])
+        self.assertEqual(user_features.batch_update_state(db, [999], {"starred": True}), [])
+
+    def test_batch_update_validation(self):
+        db = self.con
+        with self.assertRaises(ValueError) as cm:
+            user_features.batch_update_state(db, [], {"starred": True})
+        self.assertEqual(str(cm.exception), "没有选中消息")
+        with self.assertRaises(ValueError) as cm:
+            user_features.batch_update_state(db, list(range(1, 502)), {"starred": True})
+        self.assertEqual(str(cm.exception), "一次最多批量处理 500 条")
+        with self.assertRaises(ValueError) as cm:
+            user_features.batch_update_state(db, [1], "x")
+        self.assertEqual(str(cm.exception), "参数必须是对象")
+        for payload in ({}, {"bogus": 1}, {"tags_add": []}):
+            with self.assertRaises(ValueError) as cm:
+                user_features.batch_update_state(db, [1], payload)
+            self.assertEqual(str(cm.exception), "没有可更新的字段")
+
+
+class PanelBatchRouteTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+        self.make_db()
+        con = self._open_db()
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(1,123,100,'u1','a')")
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(2,123,100,'u2','b')")
+        con.commit()
+        con.close()
+
+    def _post(self, path, payload):
+        return panel.local_request("POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def test_batch_route_success_and_errors(self):
+        status, _h, body = self._post(
+            "/api/msg_state/batch",
+            {"rowids": [1, 2], "starred": True, "tags_add": ["x"]})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["updated"], 2)
+        self.assertEqual([s["rowid"] for s in data["states"]], ["1", "2"])
+        self.assertEqual(data["states"][0]["tags"], "x")
+        con = self._open_db()
+        row = con.execute("select starred,tags from user_msg_state where rowid=1").fetchone()
+        self.assertEqual((row["starred"], row["tags"]), (1, "x"))
+        con.close()
+
+        status, _h, body = self._post("/api/msg_state/batch", {"rowids": []})
+        self.assertEqual(status, 400)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "没有选中消息")
+        status, _h, body = panel.local_request("POST", "/api/msg_state/batch", b"[]")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "请求必须是对象")
+
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")):
+            status, _h, body = self._post("/api/msg_state/batch", {"rowids": [1], "starred": True})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "还没有工作库，先完成首次导出")
+
+
+class ReportFeatureTests(unittest.TestCase):
+    def test_digest_uses_full_group_stats_not_just_limit_rows(self):
+        con = _report_db()
+        now = int(time.time())
+        for i in range(205):
+            _insert_hit(con, i + 1, 1, "大群", now - 10, score=80)
+        for j in range(15):
+            _insert_hit(con, 206 + j, 2, "小群", now - 10, score=95)
+        con.commit()
+        text, rows = report_features.digest_markdown(con, 24)
+        self.assertEqual(len(rows), 200)
+        self.assertIn("共 220 条精品，涉及 2 个群；下方按分数展示前 10 条。", text)
+        self.assertIn("- 大群：205 条，最高 80 分", text)
+        self.assertIn("- 小群：15 条，最高 95 分", text)
+        self.assertEqual(text.count("### "), 10)
+        self.assertEqual(rows[0]["score"], 95)
+
+    def test_digest_fewer_rows_and_empty_text(self):
+        con = _report_db()
+        now = int(time.time())
+        for i, score in enumerate((50, 60, 70, 80), 1):
+            _insert_hit(con, i, 1, "群A", now - 10, score=score)
+        con.commit()
+        text, rows = report_features.digest_markdown(con, 24)
+        self.assertEqual(len(rows), 4)
+        self.assertIn("下方按分数展示前 4 条。", text)
+        self.assertEqual(text.count("### "), 4)
+        text, rows = report_features.digest_markdown(con, 24, groups=[999])
+        self.assertEqual(rows, [])
+        self.assertIn("共 0 条精品，涉及 0 个群；下方按分数展示前 0 条。", text)
+        self.assertIn("这段时间没有达到阈值的精品消息。", text)
+
+    def test_digest_filters_keywords_min_score_groups_title_and_hours(self):
+        con = _report_db()
+        now = int(time.time())
+        _insert_hit(con, 1, 1, "A", now - 60, who="甲", text="alpha部署教程", score=90, why="好")
+        _insert_hit(con, 2, 2, "B", now - 120, who="乙", text="beta闲聊", score=80, why="教程相关")
+        _insert_hit(con, 3, 1, "A", now - 180, who="丙", text="gamma部署", score=50, why="低分")
+        _insert_hit(con, 4, 3, "C", now - 10 * 86400, who="丁", text="delta部署", score=95, why="旧")
+        con.commit()
+        text, rows = report_features.digest_markdown(
+            con, 24, groups=[1, 2], keywords="部署,教程", min_score=60, title="自定义标题")
+        self.assertEqual([r["rowid"] for r in rows], [1, 2])
+        self.assertTrue(text.startswith("# 自定义标题\n"))
+        self.assertIn("筛选条件：最低分 60；限定 2 个群；关键词 部署 / 教程", text)
+        self.assertIn("- A：1 条，最高 90 分", text)
+        self.assertIn("- B：1 条，最高 80 分", text)
+        self.assertEqual(text.count("### "), 2)
+        all_text, all_rows = report_features.digest_markdown(con, 9999)
+        self.assertEqual(len(all_rows), 4)
+        self.assertIn("# QQ 群精品消息日报（近 9999 小时）", all_text)
+        self.assertNotIn("筛选条件：", all_text)
+
+    def test_topic_keywords(self):
+        self.assertEqual(report_features.topic_keywords({"keywords": [" a ", "b", "a", ""]}),
+                         ["a", "b", "a"])
+        self.assertEqual(report_features.topic_keywords({"keywords": "部署，教程;实测\n\n部署"}),
+                         ["部署", "教程", "实测", "部署"])
+        self.assertEqual(len(report_features.topic_keywords(
+            {"keywords": [str(i) for i in range(12)]})), 10)
+        self.assertEqual(report_features.topic_keywords({"keywords": 123}), [])
+        self.assertEqual(report_features.topic_keywords(None), [])
+
+    def test_write_daily_digest_files_slug_and_retention(self):
+        con = _report_db()
+        _insert_hit(con, 1, 1, "A", int(time.time()) - 10, text="部署教程", score=90, why="好")
+        con.commit()
+        cfg = {"topics": [
+            {"name": 'AI/部署 专题:测试?*"<>|', "keywords": ["部署"], "groups": [],
+             "min_score": 0, "days": 7},
+            {"name": "pure", "keywords": [], "groups": [1], "min_score": 0, "days": 7},
+        ]}
+        with tempfile.TemporaryDirectory() as folder:
+            for i in range(125):
+                with open(os.path.join(folder, f"aaa-{i:03d}.md"), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+            files = report_features.write_daily_digest(
+                con, cfg, folder, date_stamp="20261225", now=1700000000)
+            self.assertEqual(len(files), 3)
+            names = [os.path.basename(f) for f in files]
+            self.assertEqual(names[0], "digest-20261225.md")
+            self.assertTrue(names[1].startswith("topic-AI_"))
+            self.assertTrue(names[1].endswith("-20261225.md"))
+            self.assertEqual(names[2], "topic-pure-20261225.md")
+            for name in names:
+                self.assertTrue(os.path.isfile(os.path.join(folder, name)))
+            slug_name = names[1]
+            for ch in '\\/:*?"<>| ':
+                self.assertNotIn(ch, slug_name)
+            with open(files[0], encoding="utf-8") as handle:
+                digest = handle.read()
+            self.assertIn("# QQ 群精品消息日报（近 24 小时）", digest)
+            self.assertIn("部署教程", digest)
+            with open(files[1], encoding="utf-8") as handle:
+                topic_text = handle.read()
+            self.assertTrue(topic_text.startswith('# 专题日报 · AI/部署 专题:测试?*"<>|'))
+            self.assertIn("筛选条件：关键词 部署", topic_text)
+            with open(files[2], encoding="utf-8") as handle:
+                pure_text = handle.read()
+            self.assertIn("限定 1 个群", pure_text)
+            md_files = [n for n in os.listdir(folder) if n.endswith(".md")]
+            self.assertEqual(len(md_files), 120)
+            self.assertFalse(os.path.exists(os.path.join(folder, "aaa-007.md")))
+            self.assertTrue(os.path.exists(os.path.join(folder, "aaa-008.md")))
+            self.assertTrue(os.path.exists(os.path.join(folder, "aaa-124.md")))
+            self.assertTrue(os.path.exists(os.path.join(folder, "digest-20261225.md")))
+
+    def test_export_rows_rowids_formats_and_formula_escape(self):
+        con = _report_db()
+        now = int(time.time())
+        _insert_hit(con, 1, 1, "A", now - 10, text="第一条 alpha", score=90, why="好")
+        _insert_hit(con, 2, 2, "B", now - 20, text="第二条 beta", score=10, why="差")
+        _insert_hit(con, 3, 1, "A", now - 10 * 86400, text="第三条 gamma", score=99, why="旧")
+        con.execute("insert into user_msg_state(rowid,starred,note) values(1,1,'备注一')")
+        con.commit()
+
+        body, ctype, ext = report_features.export_rows(
+            con, days=1, min_score=80, group=1, fmt="json", rowids=[2, "bad"])
+        self.assertEqual(ext, "json")
+        self.assertIn("application/json", ctype)
+        rows = json.loads(body)
+        self.assertEqual([r["rowid"] for r in rows], ["2"])
+        self.assertEqual((rows[0]["score"], rows[0]["note"]), (10, ""))
+        self.assertTrue(rows[0]["time"])
+
+        md, ctype, ext = report_features.export_rows(
+            con, days=1, min_score=80, group=1, fmt="md", rowids=[1])
+        self.assertEqual(ext, "md")
+        self.assertIn("text/markdown", ctype)
+        self.assertIn("# QQ 精品消息导出", md)
+        self.assertIn("共 1 条", md)
+        self.assertIn("第一条 alpha", md)
+        self.assertIn("备注：备注一", md)
+        self.assertNotIn("第三条", md)
+
+        csv_text, ctype, ext = report_features.export_rows(con, fmt="csv", rowids=[1])
+        self.assertEqual(ext, "csv")
+        self.assertIn("text/csv", ctype)
+        lines = csv_text.splitlines()
+        self.assertEqual(lines[0], "rowid,time,code,name,who,score,text,why,sig,starred,is_read,tags,note,feedback")
+        self.assertIn("备注一", csv_text)
+
+        fallback, _ctype, ext = report_features.export_rows(
+            con, days=1, min_score=80, group=1, fmt="json", rowids=["bad"])
+        self.assertEqual(ext, "json")
+        self.assertEqual([r["rowid"] for r in json.loads(fallback)], ["1"])
+
+        with self.assertRaises(ValueError) as cm:
+            report_features.export_rows(con, fmt="xml")
+        self.assertIn("导出格式只支持 csv/json/md", str(cm.exception))
+
+    def test_build_backup_version_two(self):
+        con = _report_db()
+        con.execute("insert into user_msg_state(rowid,starred,note) values(1,1,'n')")
+        con.execute("insert into msg_voice(rowid,md5,duration,status,text,error,updated) "
+                    "values(1,'m',3,'done','t','',10)")
+        con.execute("insert into msg_voice(rowid,md5,duration,status,text,error,updated) "
+                    "values(2,'m2',0,'pending','','',0)")
+        con.commit()
+        data = report_features.build_backup(con)
+        self.assertEqual(data["version"], 2)
+        self.assertEqual(len(data["message_state"]), 1)
+        self.assertEqual(data["message_state"][0]["rowid"], "1")
+        self.assertEqual(len(data["voice_transcripts"]), 1)
+        voice = data["voice_transcripts"][0]
+        self.assertEqual((voice["rowid"], voice["status"], voice["text"]), ("1", "done", "t"))
+        self.assertNotIn("path", voice)
+        self.assertNotIn("sha256", voice)
+        self.assertNotIn("config", data)
+        self.assertNotIn("providers", data)
+        self.assertNotIn("active_provider", data)
+
+        data2 = report_features.build_backup(
+            con, cfg={"score_min": 70},
+            providers=[{"id": "p", "base": "http://x", "key": "SECRET"}], active_provider="p")
+        self.assertEqual(data2["config"], {"score_min": 70})
+        self.assertEqual(data2["providers"], [{"id": "p", "base": "http://x", "key": "SECRET"}])
+        self.assertEqual(data2["active_provider"], "p")
+
+    def test_preview_restore_counts_and_validation(self):
+        con = _report_db()
+        con.executescript("""
+        insert into msg(rowid,code,ts) values(1,1,1),(2,1,1),(3,1,1);
+        insert into user_msg_state(rowid,is_read,manual_unread,starred,tags,note,
+            feedback,feedback_reason,updated)
+            values(1,0,0,0,'','',0,'',0),
+                   (2,1,0,0,'','',0,'',0);
+        insert into msg_voice(rowid,md5,path,sha256,duration,status,text,error,updated)
+            values(1,'old','p1','s1',1,'done','oldtext','',0);
+        """)
+        con.commit()
+        data = {
+            "version": 2, "exported": 1700000000, "config": {"score_min": 70},
+            "message_state": [
+                {"rowid": "1", "is_read": 0, "manual_unread": 0, "starred": 1,
+                 "tags": "教程", "note": "n1", "feedback": 1, "feedback_reason": "好",
+                 "updated": 111},
+                {"rowid": "2", "is_read": 1, "manual_unread": 0, "starred": 0,
+                 "tags": "", "note": "", "feedback": 0, "feedback_reason": "",
+                 "updated": 222},
+                {"rowid": "3", "is_read": 0, "manual_unread": 0, "starred": 0,
+                 "tags": "", "note": "", "feedback": 0, "feedback_reason": "",
+                 "updated": 333},
+                {"rowid": "999999", "starred": 1},
+                {"rowid": "bad"},
+            ],
+            "voice_transcripts": [
+                {"rowid": "1", "md5": "new", "duration": 4, "status": "done",
+                 "text": "newtext", "error": "", "updated": 5},
+                {"rowid": "2", "md5": "m2", "duration": 3, "status": "done",
+                 "text": "v2", "error": "", "updated": 6},
+                {"rowid": "0", "status": "done"},
+            ],
+        }
+        info = report_features.preview_restore(con, data)
+        self.assertEqual(info, {
+            "version": 2, "exported": 1700000000,
+            "state": {"total": 4, "new": 2, "changed": 1, "same": 1},
+            "voice": {"total": 2, "new": 1, "changed": 1, "same": 0},
+            "orphan": 1,
+            "config": {"present": True, "keys": 1},
+        })
+        with self.assertRaises(ValueError) as cm:
+            report_features.preview_restore(con, "x")
+        self.assertEqual(str(cm.exception), "备份文件内容不是对象")
+        for bad in ({"message_state": "x", "voice_transcripts": []},
+                    {"message_state": [], "voice_transcripts": {}}):
+            with self.assertRaises(ValueError) as cm:
+                report_features.preview_restore(con, bad)
+            self.assertEqual(str(cm.exception), "备份文件缺少 message_state / voice_transcripts 列表")
+
+    def test_restore_state_overwrite_missing_and_orphans(self):
+        backup = {
+            "message_state": [
+                {"rowid": "1", "is_read": 1, "manual_unread": 0, "starred": 1,
+                 "tags": "教程", "note": "恢复备注", "feedback": 2,
+                 "feedback_reason": "好", "updated": 111},
+                {"rowid": "2", "is_read": 0, "manual_unread": 1, "starred": 0,
+                 "tags": "", "note": "", "feedback": -3, "feedback_reason": "",
+                 "updated": 222},
+                {"rowid": "999999", "is_read": 0, "manual_unread": 0, "starred": 1,
+                 "tags": "", "note": "", "feedback": 0, "feedback_reason": "",
+                 "updated": 333},
+            ],
+            "voice_transcripts": [
+                {"rowid": "1", "md5": "newmd5", "duration": 12, "status": "done",
+                 "text": "新的转写", "error": "", "updated": 444},
+                {"rowid": "2", "md5": "m2", "duration": 5, "status": "done",
+                 "text": "第二条语音", "error": "", "updated": 555},
+            ],
+        }
+
+        def seeded():
+            con = _report_db()
+            con.executescript("""
+            insert into msg(rowid,code,ts) values(1,1,1),(2,1,1),(3,1,1);
+            insert into user_msg_state(rowid,is_read,starred,tags,note,feedback,updated)
+                values(1,0,0,'old','old note',0,0),(2,0,0,'','','',0);
+            insert into msg_voice(rowid,md5,path,sha256,duration,status,text,error,updated)
+                values(1,'oldmd5','p1','sha-old',1,'done','旧转写','',0);
+            """)
+            con.commit()
+            return con
+
+        con = seeded()
+        stats = report_features.restore_state(con, backup, "overwrite")
+        self.assertEqual(stats, {"state": 2, "state_skipped": 1, "voice": 2, "voice_skipped": 0})
+        r1 = con.execute("select * from user_msg_state where rowid=1").fetchone()
+        self.assertEqual((r1["is_read"], r1["manual_unread"], r1["starred"], r1["tags"],
+                          r1["note"], r1["feedback"], r1["feedback_reason"], r1["updated"]),
+                         (1, 0, 1, "教程", "恢复备注", 1, "好", 111))
+        r2 = con.execute("select is_read,manual_unread,feedback,updated from user_msg_state "
+                         "where rowid=2").fetchone()
+        self.assertEqual(tuple(r2), (0, 1, -1, 222))
+        self.assertIsNone(con.execute("select 1 from user_msg_state where rowid=999999").fetchone())
+        v1 = con.execute("select * from msg_voice where rowid=1").fetchone()
+        self.assertEqual((v1["md5"], v1["duration"], v1["status"], v1["text"], v1["updated"],
+                          v1["path"], v1["sha256"]),
+                         ("newmd5", 12, "done", "新的转写", 444, "p1", "sha-old"))
+        v2 = con.execute("select md5,text,path,sha256 from msg_voice where rowid=2").fetchone()
+        self.assertEqual((v2["md5"], v2["text"], v2["path"], v2["sha256"]),
+                         ("m2", "第二条语音", None, None))
+
+        con = seeded()
+        stats = report_features.restore_state(con, backup, "missing")
+        self.assertEqual(stats, {"state": 0, "state_skipped": 3, "voice": 1, "voice_skipped": 1})
+        r1 = con.execute("select starred,note from user_msg_state where rowid=1").fetchone()
+        self.assertEqual((r1["starred"], r1["note"]), (0, "old note"))
+        self.assertEqual(con.execute("select text from msg_voice where rowid=1").fetchone()[0], "旧转写")
+        self.assertEqual(con.execute("select text from msg_voice where rowid=2").fetchone()[0], "第二条语音")
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        stats = report_features.restore_state(con, backup, "overwrite")
+        self.assertEqual(stats, {"state": 3, "state_skipped": 0, "voice": 2, "voice_skipped": 0})
+        r999 = con.execute("select starred,feedback from user_msg_state where rowid=999999").fetchone()
+        self.assertEqual((r999["starred"], r999["feedback"]), (1, 0))
+        self.assertEqual(con.execute("select text from msg_voice where rowid=2").fetchone()[0], "第二条语音")
+
+        for bad_mode in ("bad", "OVERWRITE"):
+            with self.assertRaises(ValueError) as cm:
+                report_features.restore_state(con, backup, bad_mode)
+            self.assertEqual(str(cm.exception), "恢复模式只支持 overwrite / missing")
+        with self.assertRaises(ValueError) as cm:
+            report_features.restore_state(con, "x")
+        self.assertEqual(str(cm.exception), "备份文件内容不是对象")
+
+
+class PanelConfigTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+
+    def test_save_cfg_new_fields_backup_and_normalization(self):
+        original = b'{"keep_days": 25, "signal_words": ["\xe6\x95\x99\xe7\xa8\x8b"]}'
+        with open(self.cfg_path, "wb") as handle:
+            handle.write(original)
+        payload = {
+            "score_prompt": '  只输出 {"score": 80, "why": "好"}  ',
+            "topics": [{"name": " 专题A ", "keywords": "部署,教程，部署\n实测",
+                        "groups": [456, 123, 123], "min_score": 70, "days": 3}],
+            "backup_auto": True, "backup_keep": "10",
+            "digest_auto": 1, "digest_hour": "25",
+            "ocr_url": " http://127.0.0.1:1224/ ",
+        }
+        result = panel.save_cfg(payload)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["backup"].startswith("config.json.bak-"))
+        backup_path = os.path.join(self.folder, result["backup"])
+        self.assertTrue(os.path.isfile(backup_path))
+        with open(backup_path, "rb") as handle:
+            self.assertEqual(handle.read(), original)
+        with open(self.cfg_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved, result["cfg"])
+        self.assertEqual(saved["score_prompt"], '只输出 {"score": 80, "why": "好"}')
+        self.assertEqual(saved["topics"], [{"name": "专题A", "keywords": ["部署", "教程", "实测"],
+                                            "groups": [123, 456], "min_score": 70, "days": 3}])
+        self.assertEqual((saved["backup_auto"], saved["backup_keep"]), (True, 10))
+        self.assertEqual((saved["digest_auto"], saved["digest_hour"]), (True, 23))
+        self.assertEqual(saved["ocr_url"], "http://127.0.0.1:1224")
+        self.assertEqual(saved["keep_days"], 25)
+        self.assertEqual(saved["signal_words"], ["教程"])
+
+    def test_save_cfg_validates_new_fields(self):
+        topics20 = [{"name": f"t{i}", "groups": [1]} for i in range(21)]
+        cases = [
+            ({"score_prompt": 123}, "score_prompt 必须是字符串"),
+            ({"score_prompt": "请打分"}, "JSON 输出要求"),
+            ({"score_prompt": "x" * 8001}, "过长"),
+            ({"topics": "bad"}, "topics 必须是列表"),
+            ({"topics": topics20}, "专题最多 20 个"),
+            ({"topics": ["bad"]}, "专题格式不正确"),
+            ({"topics": [{"name": "", "groups": [1]}]}, "专题名称必填"),
+            ({"topics": [{"name": "x" * 41, "groups": [1]}]}, "不超过 40"),
+            ({"topics": [{"name": "a", "groups": [1]}, {"name": "a", "groups": [2]}]},
+             "专题名称重复：a"),
+            ({"topics": [{"name": "a", "keywords": 123, "groups": [1]}]}, "关键词格式不正确"),
+            ({"topics": [{"name": "a", "keywords": [str(i) for i in range(11)]}]}, "最多 10 个"),
+            ({"topics": [{"name": "a", "keywords": ["x" * 41]}]}, "关键词过长"),
+            ({"topics": [{"name": "a", "groups": ["abc"]}]}, "群号必须是数字"),
+            ({"topics": [{"name": "a", "groups": [1], "min_score": "abc"}]}, "最低分必须是整数"),
+            ({"topics": [{"name": "a", "groups": [1], "min_score": 101}]}, "0-100"),
+            ({"topics": [{"name": "a", "groups": [1], "days": "abc"}]}, "天数必须是整数"),
+            ({"topics": [{"name": "a", "groups": [1], "days": 31}]}, "1-30"),
+            ({"topics": [{"name": "a"}]}, "至少需要关键词"),
+            ({"backup_keep": "abc"}, "backup_keep 必须是整数"),
+            ({"digest_hour": "abc"}, "digest_hour 必须是整数"),
+            ({"ocr_url": "abc"}, "ocr_url 要填 http:// 或 https://"),
+            ({"ocr_url": 123}, "ocr_url 必须是字符串"),
+            ({"bogus": 1}, "不认识的字段"),
+        ]
+        for payload, expected in cases:
+            result = panel.save_cfg(payload)
+            self.assertFalse(result["ok"], payload)
+            self.assertIn(expected, result["error"], payload)
+        self.assertFalse(os.path.exists(self.cfg_path))
+
+    def test_save_cfg_clamps_and_minimal_topic(self):
+        result = panel.save_cfg({"topics": [{"name": "仅最低分", "min_score": "60"}]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["cfg"]["topics"], [{"name": "仅最低分", "keywords": [],
+                                                    "groups": [], "min_score": 60, "days": 7}])
+        for payload, key, expected in (
+                ({"backup_keep": 0}, "backup_keep", 1),
+                ({"backup_keep": 100}, "backup_keep", 60),
+                ({"digest_hour": -5}, "digest_hour", 0),
+                ({"digest_hour": 30}, "digest_hour", 23),
+                ({"ocr_url": ""}, "ocr_url", ""),
+                ({"score_prompt": ""}, "score_prompt", ""),
+                ({"topics": []}, "topics", [])):
+            result = panel.save_cfg(payload)
+            self.assertTrue(result["ok"], payload)
+            self.assertEqual(result["cfg"][key], expected)
+
+    def test_q_setup_probe_route_and_failures(self):
+        self.make_db()
+        now = int(time.time())
+        con = self._open_db()
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(1,123,?,'u1','a')", (now,))
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(2,123,?,'u2','b')", (now,))
+        con.commit()
+        con.close()
+        self._write_cfg({"groups": [123]})
+        with open(os.path.join(self.folder, "db_key.json"), "w", encoding="utf-8") as handle:
+            json.dump({"key_expr": "x"}, handle)
+        opener = mock.MagicMock()
+        opener.open.return_value = FakeResponse({"data": [{"id": "m1"}, {"id": "m2"}]})
+        with mock.patch.object(model, "BASE", "http://127.0.0.1:9999/v1"), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}), \
+                mock.patch.object(model, "api_key", return_value="k"), \
+                mock.patch.object(qq_paths, "status", return_value={"effective": "D:\\QQ_file\\10001\\nt_qq"}), \
+                mock.patch.object(panel, "_opener", return_value=opener):
+            res = panel.q_setup({})
+        steps = {s["id"]: s for s in res["steps"]}
+        self.assertEqual(list(steps), ["qq_dir", "location", "decrypt", "export", "groups", "model"])
+        self.assertTrue(steps["qq_dir"]["ok"])
+        self.assertEqual(steps["qq_dir"]["detail"], "QQ 数据目录：D:\\QQ_file\\10001\\nt_qq")
+        self.assertEqual(steps["qq_dir"]["action"], "settings:qq")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["db_exists"])
+        self.assertEqual(res["work"], self.folder)
+        self.assertTrue(res["key_present"])
+        self.assertEqual(res["groups"], 1)
+        self.assertEqual(steps["location"]["detail"], f"工作目录：{self.folder}；缓存目录：{self.folder}")
+        self.assertEqual(steps["location"]["action"], "settings:cache")
+        self.assertEqual(steps["decrypt"]["detail"], "已取得解密密钥（不显示内容）")
+        self.assertEqual(steps["export"]["detail"], "工作库已就绪（明文消息 2 条）")
+        self.assertEqual(steps["groups"]["detail"], "已选 1 个群")
+        self.assertEqual(steps["model"]["detail"], "已连通 http://127.0.0.1:9999/v1（2 个模型）")
+        req = opener.open.call_args[0][0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:9999/v1/models")
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers["authorization"], "Bearer k")
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 2)
+
+        with mock.patch.object(model, "BASE", "http://127.0.0.1:9999/v1"), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}), \
+                mock.patch.object(qq_paths, "status", return_value={"effective": "D:\\QQ_file\\10001\\nt_qq"}), \
+                mock.patch.object(panel, "_opener") as no_open:
+            status, _h, body = panel.local_request("GET", "/api/setup?probe=0")
+        self.assertEqual(status, 200)
+        no_open.assert_not_called()
+        data = json.loads(body.decode("utf-8"))
+        model_step = next(s for s in data["steps"] if s["id"] == "model")
+        self.assertEqual(model_step["detail"], "http://127.0.0.1:9999/v1 / test-model（未探测）")
+        self.assertTrue(model_step["ok"])
+
+        bad_opener = mock.MagicMock()
+        bad_opener.open.side_effect = OSError("refused")
+        with mock.patch.object(model, "BASE", "http://127.0.0.1:9999/v1"), \
+                mock.patch.object(model, "api_key", return_value=""), \
+                mock.patch.object(panel, "_opener", return_value=bad_opener):
+            res = panel.q_setup({})
+        model_step = next(s for s in res["steps"] if s["id"] == "model")
+        self.assertFalse(model_step["ok"])
+        self.assertEqual(model_step["detail"], "连不上 http://127.0.0.1:9999/v1：OSError")
+        self.assertFalse(res["ok"])
+
+    def test_q_setup_missing_db_key_groups_and_tables(self):
+        self._write_cfg({"groups": []})
+        bad_opener = mock.MagicMock()
+        bad_opener.open.side_effect = OSError("refused")
+        qq_state = {"effective": ""}
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")), \
+                mock.patch.object(model, "BASE", "http://127.0.0.1:9999/v1"), \
+                mock.patch.object(model, "api_key", return_value=""), \
+                mock.patch.object(qq_paths, "status", side_effect=lambda: qq_state), \
+                mock.patch.object(panel, "_opener", return_value=bad_opener):
+            res = panel.q_setup({"probe": ["1"]})
+        steps = {s["id"]: s for s in res["steps"]}
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["db_exists"])
+        self.assertFalse(res["key_present"])
+        self.assertEqual(res["groups"], 0)
+        self.assertEqual(steps["export"]["detail"], "还没有工作库 work/qqchat.sqlite，先做首次导出")
+        self.assertIn("缺少 work/db_key.json", steps["decrypt"]["detail"])
+        self.assertIn("还没勾选群", steps["groups"]["detail"])
+        self.assertFalse(steps["qq_dir"]["ok"])
+        self.assertIn("没找到 QQ 的 nt_qq 目录", steps["qq_dir"]["detail"])
+        self.assertTrue(steps["model"]["detail"].startswith("连不上 http://127.0.0.1:9999/v1"))
+
+        partial_path = os.path.join(self.folder, "partial.sqlite")
+        partial = sqlite3.connect(partial_path)
+        partial.executescript("create table msg(rowid integer primary key, code integer, ts integer);"
+                              "insert into msg values(1,123,100);")
+        partial.commit()
+        partial.close()
+        self._write_cfg({"groups": [123]})
+        with open(os.path.join(self.folder, "db_key.json"), "w", encoding="utf-8") as handle:
+            json.dump({"key_expr": "x"}, handle)
+        qq_state["effective"] = "D:\\QQ_file\\10001\\nt_qq"
+        with mock.patch.object(panel, "DB", partial_path), \
+                mock.patch.object(model, "BASE", "http://127.0.0.1:9999/v1"), \
+                mock.patch.object(qq_paths, "status", side_effect=lambda: qq_state), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}):
+            res = panel.q_setup({"probe": ["0"]})
+        steps = {s["id"]: s for s in res["steps"]}
+        self.assertTrue(res["db_exists"])
+        self.assertFalse(res["ok"])
+        self.assertEqual(steps["export"]["detail"],
+                         "工作库缺少表：cand, grp, hit, person（重新运行导出）")
+        self.assertEqual(steps["model"]["detail"], "http://127.0.0.1:9999/v1 / test-model（未探测）")
+        self.assertTrue(steps["model"]["ok"])
+
+
+
+
+
+def _cand_columns_sql():
+    return ("insert into cand(rowid,code,name,ts,uid,who,text,sig,judged,score,why,tries,err) "
+            "values(?,?,?,?,?,?,?,'',?,?,?,?,?)")
+
+
+class PanelWorkbenchScoreTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+        self.make_db()
+
+    def _post(self, path, payload):
+        return panel.local_request(
+            "POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def test_q_workbench_counts_rows_and_model_info(self):
+        con = self._open_db()
+        now = int(time.time())
+        con.executemany(_cand_columns_sql(), [
+            (1, 123, "群A", now - 10, "u1", "甲", "消息1", -1, 40, "旧理由", 3, "e1"),
+            (2, 456, "", now - 20, "u2", "乙", "消息2", 0, None, "", 1, "漏答"),
+            (3, 123, "群A", now - 30, "u3", "丙", "消息3", 1, 80, "好", 0, ""),
+            (4, 123, "", now - 40, "u4", "丁", "消息4", -1, 0, "", 3, "e4"),
+        ])
+        con.commit()
+        con.close()
+        _ = None
+        self._write_cfg({"score_prompt": "CUSTOM", "score_min": 77})
+        with mock.patch.object(model, "BASE", "http://127.0.0.1:9/v1"), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}):
+            res = panel.q_workbench({})
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["counts"], {"pending": 1, "failed": 2, "done": 1, "hits": 0})
+        self.assertEqual([r["rowid"] for r in res["rows"]], ["1", "4"])
+        first = res["rows"][0]
+        self.assertEqual((first["gname"], first["tries"], first["err"]),
+                         ("群A", 3, "e1"))
+        self.assertEqual((first["score"], first["why"]), (40, "旧理由"))
+        self.assertIsInstance(first["ts"], int)
+        last = res["rows"][1]
+        self.assertEqual((last["gname"], last["tries"], last["err"]), ("123", 3, "e4"))
+        self.assertEqual((last["score"], last["why"]), (0, ""))
+        self.assertEqual(res["prompt"], "CUSTOM")
+        self.assertEqual(res["default_prompt"], model.PROMPT_HEAD)
+        self.assertEqual(res["model"], {"base": "http://127.0.0.1:9/v1", "name": "test-model"})
+        self.assertEqual(res["score_min"], 77)
+
+        pending = panel.q_workbench({"status": ["pending"]})
+        self.assertEqual([r["rowid"] for r in pending["rows"]], ["2"])
+        self.assertEqual(pending["rows"][0]["gname"], "456")
+        done = panel.q_workbench({"status": ["done"]})
+        self.assertEqual([r["rowid"] for r in done["rows"]], ["3"])
+        fallback = panel.q_workbench({"status": ["bogus"], "limit": ["1"], "offset": ["1"]})
+        self.assertEqual(fallback["status"], "failed")
+        self.assertEqual([r["rowid"] for r in fallback["rows"]], ["4"])
+        self.assertEqual(panel.q_workbench({"limit": ["bad"], "offset": ["-3"]})["rows"][0]["rowid"], "1")
+
+    def test_q_workbench_legacy_schema_without_tries_err(self):
+        old_path = os.path.join(self.folder, "legacy_wb.sqlite")
+        old = sqlite3.connect(old_path)
+        old.executescript("""
+        create table cand(rowid integer primary key, code integer, name text, ts integer,
+            uid text, who text, text text, sig text, judged integer default 0,
+            score integer, why text);
+        create table hit(rowid integer primary key, code integer, name text, ts integer,
+            who text, text text, score integer, why text, sig text);
+        insert into cand values(7,321,'',500,'u','甲','旧消息','',-1,0,'');
+        """)
+        old.commit()
+        old.close()
+        with mock.patch.object(panel, "DB", old_path):
+            res = panel.q_workbench({})
+        self.assertEqual(res["counts"], {"pending": 0, "failed": 1, "done": 0, "hits": 0})
+        row = res["rows"][0]
+        self.assertEqual((row["rowid"], row["gname"], row["tries"], row["err"], row["score"]),
+                         ("7", "321", 0, "", 0))
+
+    def test_score_requeue_all_rowids_and_errors(self):
+        con = self._open_db()
+        now = int(time.time())
+        con.executemany(_cand_columns_sql(), [
+            (1, 123, "A", now - 10, "u", "甲", "t1", -1, 40, "bad", 3, "e1"),
+            (2, 123, "A", now - 20, "u", "乙", "t2", -1, 0, "", 3, "e2"),
+            (3, 123, "A", now - 30, "u", "丙", "t3", 0, None, "", 0, ""),
+            (4, 123, "A", now - 40, "u", "丁", "t4", 1, 88, "good", 0, ""),
+        ])
+        _insert_hit(con, 4, 123, "A", now - 40, who="丁", text="t4", score=88, why="good")
+        con.commit()
+        con.close()
+
+        res = panel.score_requeue({"rowids": ["4", 4, "bad", -5]})
+        self.assertEqual(res, {"ok": True, "requeued": 1, "pending": 2, "failed": 2})
+        con = self._open_db()
+        row = con.execute("select judged,score,why,tries,err from cand where rowid=4").fetchone()
+        self.assertEqual(tuple(row), (0, None, "", 0, ""))
+        self.assertIsNone(con.execute("select 1 from hit where rowid=4").fetchone())
+        con.close()
+
+        res = panel.score_requeue({"all": True})
+        self.assertEqual(res, {"ok": True, "requeued": 2, "pending": 4, "failed": 0})
+        con = self._open_db()
+        for rid in (1, 2):
+            row = con.execute("select judged,score,why,tries,err from cand where rowid=?", (rid,)).fetchone()
+            self.assertEqual(tuple(row), (0, None, "", 0, ""))
+        con.close()
+
+        self.assertEqual(panel.score_requeue({"rowids": [999]}),
+                         {"ok": True, "requeued": 0, "pending": 4, "failed": 0})
+        self.assertEqual(panel.score_requeue({"all": True}),
+                         {"ok": True, "requeued": 0, "pending": 4, "failed": 0})
+
+        for payload, expected in (
+                ([], "请求必须是对象"),
+                ({}, "需要 rowids 或 all=true"),
+                ({"rowids": list(range(1, 502))}, "一次最多重评 500 条")):
+            with self.assertRaises(ValueError) as cm:
+                panel.score_requeue(payload)
+            self.assertEqual(str(cm.exception), expected)
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")):
+            with self.assertRaises(ValueError) as cm:
+                panel.score_requeue({"all": True})
+            self.assertEqual(str(cm.exception), "还没有工作库，先完成首次导出")
+
+    def test_score_preview_status_rows_group_min_and_missing(self):
+        con = self._open_db()
+        now = int(time.time())
+        con.executemany(_cand_columns_sql(), [
+            (1, 123, "群A", now - 100, "u1", "甲", "消息1", -1, 0, "", 3, "e"),
+            (2, 456, "群B", now - 50, "u2", "乙", "消息2", 0, None, "", 0, ""),
+            (3, 123, "群A", now - 30, "u3", "丙", "消息3", 1, 80, "旧理由", 0, ""),
+            (4, 456, "群B", now - 200, "u4", "丁", "消息4", -1, 0, "", 3, "e"),
+        ])
+        con.commit()
+        con.close()
+        self._write_cfg({"group_rules": {"123": {"score_min": 75}}})
+        judge = mock.MagicMock(return_value=(
+            [{"i": 1, "score": 70, "why": "w1"},
+             {"i": 2, "score": 0, "why": "漏答", "missing": True}], {"t": 1}))
+        with mock.patch.object(model, "judge", judge):
+            res = panel.score_preview({"status": "failed", "limit": 2, "prompt": "MYPROMPT"})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["prompt_used"])
+        self.assertEqual(res["meta"], {"t": 1})
+        self.assertEqual([i["rowid"] for i in res["items"]], ["1", "4"])
+        first = res["items"][0]
+        self.assertEqual((first["old_score"], first["old_why"], first["new_score"],
+                          first["new_why"], first["missing"], first["score_min"],
+                          first["old_hit"], first["new_hit"]),
+                         (0, "", 70, "w1", False, 75, False, False))
+        self.assertEqual((first["name"], first["who"], first["text"]), ("群A", "甲", "消息1"))
+        second = res["items"][1]
+        self.assertEqual((second["rowid"], second["score_min"], second["missing"],
+                          second["new_score"], second["new_why"], second["new_hit"]),
+                         ("4", 62, True, None, "漏答", False))
+        judge.assert_called_once_with([("群A", "甲", "消息1"), ("群B", "丁", "消息4")],
+                                      timeout=120, prompt="MYPROMPT")
+
+        judge2 = mock.MagicMock(return_value=(
+            [{"i": 1, "score": 80, "why": "new3"},
+             {"i": 2, "score": 90, "why": "new2"}], {"t": 2}))
+        with mock.patch.object(model, "judge", judge2):
+            res = panel.score_preview({"rowids": ["3", "2", "3", "bad"], "status": "failed",
+                                       "prompt": "   "})
+        self.assertFalse(res["prompt_used"])
+        self.assertEqual(res["meta"], {"t": 2})
+        self.assertEqual([i["rowid"] for i in res["items"]], ["3", "2"])
+        first = res["items"][0]
+        self.assertEqual((first["old_score"], first["old_why"], first["old_hit"],
+                          first["new_score"], first["new_hit"], first["score_min"]),
+                         (80, "旧理由", True, 80, True, 75))
+        second = res["items"][1]
+        self.assertEqual((second["old_score"], second["old_why"], second["old_hit"],
+                          second["new_score"], second["new_hit"], second["score_min"]),
+                         (None, "", False, 90, True, 62))
+        self.assertEqual(judge2.call_args.kwargs, {"timeout": 120, "prompt": None})
+        self.assertEqual(judge2.call_args.args[0], [("群A", "丙", "消息3"), ("群B", "乙", "消息2")])
+
+        judge3 = mock.MagicMock()
+        with mock.patch.object(model, "judge", judge3):
+            res = panel.score_preview({"rowids": [999]})
+        self.assertEqual(res, {"ok": False, "error": "没有可预览的候选消息"})
+        judge3.assert_not_called()
+
+        with mock.patch.object(model, "judge", side_effect=RuntimeError("down")):
+            res = panel.score_preview({"rowids": [1]})
+        self.assertEqual(res, {"ok": False, "error": "RuntimeError: down"})
+        with self.assertRaises(ValueError) as cm:
+            panel.score_preview([])
+        self.assertEqual(str(cm.exception), "请求必须是对象")
+
+    def test_score_test_helpers(self):
+        judge = mock.MagicMock(return_value=([{"i": 1, "score": 84, "why": "清晰"}], {"ms": 1}))
+        with mock.patch.object(model, "judge", judge), \
+                mock.patch.object(model, "BASE", "http://x/v1"), \
+                mock.patch.dict(os.environ, {"LLAMA_MODEL": "test-model"}):
+            res = panel.score_test("自定义文本", "CUSTOM")
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["score"], res["why"], res["missing"], res["prompt_used"]),
+                         (84, "清晰", False, True))
+        self.assertIsInstance(res["secs"], float)
+        self.assertEqual(res["base"], "http://x/v1")
+        self.assertEqual(res["model"], "test-model")
+        self.assertEqual(res["meta"], {"ms": 1})
+        self.assertEqual(res["sample"], "自定义文本")
+        judge.assert_called_once_with([("自检群", "某人", "自定义文本")], timeout=90, prompt="CUSTOM")
+
+        judge2 = mock.MagicMock(return_value=([{"i": 1, "score": 0, "why": "漏答", "missing": True}], {}))
+        with mock.patch.object(model, "judge", judge2):
+            res = panel.score_test(None)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["missing"])
+        self.assertFalse(res["prompt_used"])
+        self.assertIn("教程", res["sample"])
+        self.assertEqual(judge2.call_args.kwargs, {"timeout": 90})
+        self.assertEqual(judge2.call_args.args[0][0][2], res["sample"])
+
+        with mock.patch.object(model, "judge", side_effect=RuntimeError("down")), \
+                mock.patch.object(model, "BASE", "http://x/v1"):
+            res = panel.score_test(None)
+        self.assertEqual(res, {"ok": False, "error": "RuntimeError: down", "base": "http://x/v1"})
+
+        judge3 = mock.MagicMock(return_value=([{"i": 1, "score": 1, "why": ""}], {}))
+        with mock.patch.object(model, "judge", judge3):
+            res = panel.score_test("x" * 700)
+        self.assertEqual(len(res["sample"]), 600)
+
+    def test_workbench_and_score_routes(self):
+        con = self._open_db()
+        now = int(time.time())
+        con.executemany(_cand_columns_sql(), [
+            (1, 123, "群A", now - 10, "u1", "甲", "t1", -1, 0, "", 3, "e"),
+            (2, 123, "群A", now - 20, "u1", "甲", "t2", 1, 88, "ok", 0, ""),
+        ])
+        con.commit()
+        con.close()
+
+        status, _h, body = self._post("/api/score/requeue", {"rowids": [1]})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual((data["ok"], data["requeued"]), (True, 1))
+        status, _h, body = self._post("/api/score/requeue", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "需要 rowids 或 all=true")
+        status, _h, body = panel.local_request("POST", "/api/score/requeue", b"[]")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "请求必须是对象")
+
+        judge = mock.MagicMock(return_value=([{"i": 1, "score": 88, "why": "不错"}], {"ms": 5}))
+        with mock.patch.object(model, "judge", judge):
+            status, _h, body = self._post("/api/score/preview", {"rowids": [1]})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["items"][0]["new_score"], 88)
+        judge.assert_called_once_with([("群A", "甲", "t1")], timeout=120, prompt=None)
+        status, _h, body = panel.local_request("POST", "/api/score/preview", b"[]")
+        self.assertEqual(status, 500)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "ValueError: 请求必须是对象")
+
+        judge2 = mock.MagicMock(return_value=([{"i": 1, "score": 75, "why": "清晰"}], {"ms": 1}))
+        with mock.patch.object(model, "judge", judge2):
+            status, _h, body = self._post("/api/score_test", {"text": "测试文本"})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual((data["ok"], data["score"]), (True, 75))
+        judge2.assert_called_once_with([("自检群", "某人", "测试文本")], timeout=90)
+
+        status, _h, body = panel.local_request("GET", "/api/workbench?status=pending")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["counts"]["pending"], 1)
+        self.assertEqual(data["rows"][0]["rowid"], "1")
+
+
+class PanelBackupRestoreTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+        self.make_db()
+
+    def _post(self, path, payload):
+        return panel.local_request(
+            "POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def test_backup_download_strips_provider_keys(self):
+        con = self._open_db()
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(1,123,100,'u1','a')")
+        con.execute("insert into user_msg_state(rowid,starred,note) values(1,1,'n')")
+        con.execute("insert into msg_voice(rowid,md5,path,sha256,duration,status,text,error,updated) "
+                    "values(1,'md5v','p','s',2,'done','转写内容','',10)")
+        con.execute("insert into msg_voice(rowid,md5,duration,status,text,error,updated) "
+                    "values(2,'m2',0,'pending','','',0)")
+        con.commit()
+        con.close()
+        with open(panel.AI_PROVIDERS, "w", encoding="utf-8") as handle:
+            json.dump({"active": "p1", "providers": [
+                {"id": "p1", "label": "P", "base": "http://x", "model": "m",
+                 "key": "SECRET-KEY-VALUE", "local_key": False}]}, handle)
+        status, headers, body = panel.local_request("GET", "/api/backup")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertIn("qq_monitor_backup_", headers["Content-Disposition"])
+        self.assertIn(".json", headers["Content-Disposition"])
+        text = body.decode("utf-8")
+        self.assertNotIn("SECRET-KEY-VALUE", text)
+        data = json.loads(text)
+        self.assertEqual(data["version"], 2)
+        self.assertIsInstance(data["config"], dict)
+        self.assertEqual(len(data["message_state"]), 1)
+        state = data["message_state"][0]
+        self.assertEqual((state["rowid"], state["starred"], state["note"]), ("1", 1, "n"))
+        self.assertEqual(len(data["voice_transcripts"]), 1)
+        voice = data["voice_transcripts"][0]
+        self.assertEqual((voice["rowid"], voice["status"], voice["text"]), ("1", "done", "转写内容"))
+        self.assertEqual(data["active_provider"], "p1")
+        providers = data["providers"]
+        self.assertEqual(len(providers), 1)
+        self.assertNotIn("key", providers[0])
+        self.assertEqual(providers[0]["local_key"], False)
+        self.assertEqual(providers[0]["base"], "http://x")
+
+    def test_backups_listing_and_payload_loader(self):
+        folder = os.path.join(self.folder, "backups")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "qq_monitor_backup_20261224.json"), "w", encoding="utf-8") as h:
+            h.write('{"version": 2, "n": 1}')
+        with open(os.path.join(folder, "qq_monitor_backup_20261225.json"), "w", encoding="utf-8") as h:
+            h.write('{"version": 2, "n": 2}')
+        with open(os.path.join(folder, "other.json"), "w", encoding="utf-8") as h:
+            h.write("{}")
+        status, _h, body = panel.local_request("GET", "/api/backups")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["dir"], folder)
+        self.assertEqual([i["name"] for i in data["items"]],
+                         ["qq_monitor_backup_20261225.json", "qq_monitor_backup_20261224.json"])
+        first = data["items"][0]
+        self.assertIsInstance(first["bytes"], int)
+        self.assertIsInstance(first["mtime"], int)
+        self.assertGreater(first["bytes"], 0)
+
+        self.assertEqual(panel.load_backup_payload({"data": {"a": 1}}), {"a": 1})
+        self.assertEqual(panel.load_backup_payload({"file": "qq_monitor_backup_20261225.json"}),
+                         {"version": 2, "n": 2})
+        for payload, expected in (
+                ({"file": "../x.json"}, "备份文件名不合法"),
+                ({"file": "not_a_backup.json"}, "备份文件名不合法"),
+                ({"file": "qq_monitor_backup_20990101.json"}, "找不到这个本地备份文件"),
+                ({}, "缺少备份内容：请上传备份 JSON 或选择本地自动备份"),
+                ([], "请求必须是对象")):
+            with self.assertRaises(ValueError) as cm:
+                panel.load_backup_payload(payload)
+            self.assertEqual(str(cm.exception), expected, payload)
+
+    def test_restore_preview_missing_overwrite_config_and_errors(self):
+        con = self._open_db()
+        con.executescript("""
+        insert into msg(rowid,code,ts,uid,text) values(1,123,1,'u','a'),(2,123,1,'u','b'),
+            (3,123,1,'u','c');
+        insert into user_msg_state(rowid,is_read,manual_unread,starred,tags,note,
+            feedback,feedback_reason,updated) values(1,0,0,0,'','old',0,'',5);
+        insert into msg_voice(rowid,md5,path,sha256,duration,status,text,error,updated)
+            values(1,'oldmd5','p1','sha-old',1,'done','旧转写','',7);
+        """)
+        con.commit()
+        con.close()
+        self._write_cfg({"keep_days": 15})
+        folder = os.path.join(self.folder, "backups")
+        os.makedirs(folder, exist_ok=True)
+        backup_data = {
+            "version": 2, "exported": 1700000000,
+            "config": {"score_min": 77, "signal_words": ["教程", "实测"],
+                       "topics": [{"name": "专题A", "keywords": ["部署"], "groups": [123],
+                                   "min_score": 60, "days": 3}],
+                       "bogus": "drop"},
+            "message_state": [
+                {"rowid": "1", "is_read": 1, "manual_unread": 0, "starred": 1,
+                 "tags": "教程", "note": "恢复备注", "feedback": 2,
+                 "feedback_reason": "好", "updated": 111},
+                {"rowid": "2", "is_read": 0, "manual_unread": 1, "starred": 0,
+                 "tags": "", "note": "", "feedback": -3, "feedback_reason": "",
+                 "updated": 222},
+                {"rowid": "999999", "starred": 1, "updated": 333},
+            ],
+            "voice_transcripts": [
+                {"rowid": "1", "md5": "newmd5", "duration": 12, "status": "done",
+                 "text": "新的转写", "error": "", "updated": 444},
+                {"rowid": "2", "md5": "m2", "duration": 5, "status": "done",
+                 "text": "第二条语音", "error": "", "updated": 555},
+            ],
+        }
+        with open(os.path.join(folder, "qq_monitor_backup_20261225.json"), "w", encoding="utf-8") as h:
+            json.dump(backup_data, h, ensure_ascii=False)
+
+        status, _h, body = self._post("/api/backup/restore/preview",
+                                      {"file": "qq_monitor_backup_20261225.json"})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data, {
+            "ok": True, "version": 2, "exported": 1700000000,
+            "state": {"total": 3, "new": 2, "changed": 1, "same": 0},
+            "voice": {"total": 2, "new": 1, "changed": 1, "same": 0},
+            "orphan": 1, "config": {"present": True, "keys": 4},
+        })
+        status, _h, body = self._post("/api/backup/restore/preview", {"file": "../evil.json"})
+        self.assertEqual(status, 400)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "备份文件名不合法")
+
+        status, _h, body = self._post("/api/backup/restore",
+                                      {"file": "qq_monitor_backup_20261225.json", "mode": "missing"})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data, {"ok": True, "state": 1, "state_skipped": 2, "voice": 1,
+                                "voice_skipped": 1, "config_restored": False, "config_note": ""})
+        con = self._open_db()
+        row1 = con.execute("select starred,note from user_msg_state where rowid=1").fetchone()
+        self.assertEqual((row1["starred"], row1["note"]), (0, "old"))
+        row2 = con.execute("select is_read,manual_unread,feedback,updated from user_msg_state "
+                           "where rowid=2").fetchone()
+        self.assertEqual(tuple(row2), (0, 1, -1, 222))
+        v1 = con.execute("select md5,text from msg_voice where rowid=1").fetchone()
+        self.assertEqual((v1["md5"], v1["text"]), ("oldmd5", "旧转写"))
+        v2 = con.execute("select md5,text from msg_voice where rowid=2").fetchone()
+        self.assertEqual((v2["md5"], v2["text"]), ("m2", "第二条语音"))
+        con.close()
+
+        status, _h, body = self._post("/api/backup/restore",
+                                      {"data": backup_data, "mode": "overwrite", "restore_config": True})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data, {"ok": True, "state": 2, "state_skipped": 1, "voice": 2,
+                                "voice_skipped": 0, "config_restored": True, "config_note": ""})
+        con = self._open_db()
+        row1 = con.execute("select * from user_msg_state where rowid=1").fetchone()
+        self.assertEqual((row1["is_read"], row1["starred"], row1["tags"], row1["note"],
+                          row1["feedback"], row1["feedback_reason"], row1["updated"]),
+                         (1, 1, "教程", "恢复备注", 1, "好", 111))
+        self.assertIsNone(con.execute("select 1 from user_msg_state where rowid=999999").fetchone())
+        v1 = con.execute("select * from msg_voice where rowid=1").fetchone()
+        self.assertEqual((v1["md5"], v1["duration"], v1["text"], v1["updated"],
+                          v1["path"], v1["sha256"]),
+                         ("newmd5", 12, "新的转写", 444, "p1", "sha-old"))
+        v2 = con.execute("select text,path from msg_voice where rowid=2").fetchone()
+        self.assertEqual((v2["text"], v2["path"]), ("第二条语音", None))
+        con.close()
+        cfg = rules.load()
+        self.assertEqual((cfg["keep_days"], cfg["score_min"]), (15, 77))
+        self.assertEqual(cfg["signal_words"], ["教程", "实测"])
+        self.assertEqual(cfg["topics"], [{"name": "专题A", "keywords": ["部署"], "groups": [123],
+                                          "min_score": 60, "days": 3}])
+        self.assertNotIn("bogus", cfg)
+        self.assertTrue(any(n.startswith("config.json.bak-") for n in os.listdir(self.folder)))
+
+        status, _h, body = self._post("/api/backup/restore", {
+            "data": {"message_state": [], "voice_transcripts": [],
+                     "config": {"signal_words": []}}, "restore_config": True})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["config_restored"])
+        self.assertEqual(data["config_note"], "主题词表不能全空")
+
+        status, _h, body = self._post("/api/backup/restore", {"data": backup_data, "mode": "bad"})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "恢复模式只支持 overwrite / missing")
+        status, _h, body = panel.local_request("POST", "/api/backup/restore", b"[]")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "请求必须是对象")
+
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")):
+            for path, payload in (("/api/backup/restore/preview", {"data": backup_data}),
+                                  ("/api/backup/restore", {"data": backup_data})):
+                status, _h, body = self._post(path, payload)
+                self.assertEqual(status, 400, path)
+                data = json.loads(body.decode("utf-8"))
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["error"], "还没有工作库，先完成首次导出再恢复备份")
+
+    def test_digest_run_direct_and_route(self):
+        con = self._open_db()
+        _insert_hit(con, 1, 123, "群A", int(time.time()) - 60, text="部署教程", score=90, why="好")
+        con.commit()
+        con.close()
+        self._write_cfg({"topics": [{"name": "专题A", "keywords": ["部署"], "groups": [],
+                                     "min_score": 0, "days": 7}]})
+        res = panel.q_digest_run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["dir"], os.path.join(self.folder, "digests"))
+        self.assertEqual(len(res["files"]), 2)
+        for name in res["files"]:
+            self.assertTrue(os.path.isfile(os.path.join(res["dir"], name)))
+        status, _h, body = self._post("/api/digest/run", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body.decode("utf-8"))["ok"])
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")):
+            self.assertEqual(panel.q_digest_run(),
+                             {"ok": False, "error": "还没有工作库，先完成首次导出"})
+            status, _h, body = self._post("/api/digest/run", {})
+            self.assertEqual(status, 400)
+            data = json.loads(body.decode("utf-8"))
+            self.assertEqual(data["error"], "还没有工作库，先完成首次导出")
+
+
+class AutoMaintenanceTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+        self.make_db()
+        self.con = self._open_db()
+        _insert_hit(self.con, 1, 123, "群A", int(time.time()) - 100,
+                    text="部署教程", score=90, why="好")
+        self.con.commit()
+
+    def test_maybe_auto_backup_writes_keeps_and_is_idempotent(self):
+        cfg = dict(rules.DEFAULT)
+        self.assertIsNone(monitor.maybe_auto_backup(self.con, cfg, today="20261225"))
+        cfg.update(backup_auto=True, backup_keep=2)
+        folder = os.path.join(self.folder, "backups")
+        os.makedirs(folder)
+        for day in range(20, 25):
+            with open(os.path.join(folder, f"qq_monitor_backup_202612{day}.json"), "w",
+                      encoding="utf-8") as h:
+                h.write("{}")
+        with open(os.path.join(folder, "keep.txt"), "w", encoding="utf-8") as h:
+            h.write("x")
+        path = monitor.maybe_auto_backup(self.con, cfg, today="20261225")
+        self.assertEqual(path, os.path.join(folder, "qq_monitor_backup_20261225.json"))
+        self.assertTrue(os.path.isfile(path))
+        with open(path, encoding="utf-8") as h:
+            data = json.load(h)
+        self.assertEqual(data["version"], 2)
+        self.assertTrue(data["config"]["backup_auto"])
+        self.assertIsInstance(data["message_state"], list)
+        self.assertIsInstance(data["voice_transcripts"], list)
+        names = sorted(os.listdir(folder))
+        self.assertEqual(names, ["keep.txt", "qq_monitor_backup_20261224.json",
+                                 "qq_monitor_backup_20261225.json"])
+        with open(path, "w", encoding="utf-8") as h:
+            h.write("SENTINEL")
+        self.assertIsNone(monitor.maybe_auto_backup(self.con, cfg, today="20261225"))
+        with open(path, encoding="utf-8") as h:
+            self.assertEqual(h.read(), "SENTINEL")
+
+        work2 = os.path.join(self.folder, "work2")
+        folder2 = os.path.join(work2, "backups")
+        os.makedirs(folder2)
+        for day in range(1, 9):
+            with open(os.path.join(folder2, f"qq_monitor_backup_202612{day:02d}.json"), "w",
+                      encoding="utf-8") as h:
+                h.write("{}")
+        cfg_bad = dict(cfg, backup_keep="bad")
+        with mock.patch.object(rules, "WORK", work2):
+            path2 = monitor.maybe_auto_backup(self.con, cfg_bad, today="20261209")
+        self.assertEqual(path2, os.path.join(folder2, "qq_monitor_backup_20261209.json"))
+        names2 = sorted(n for n in os.listdir(folder2)
+                        if n.startswith("qq_monitor_backup_"))
+        self.assertEqual(len(names2), 7)
+        self.assertEqual(names2[0], "qq_monitor_backup_20261203.json")
+        self.assertEqual(names2[-1], "qq_monitor_backup_20261209.json")
+
+    def test_maybe_auto_digest_hour_gate_topics_and_idempotent(self):
+        cfg = dict(rules.DEFAULT)
+        self.assertIsNone(monitor.maybe_auto_digest(self.con, cfg))
+        today = time.localtime()
+        stamp = time.strftime("%Y%m%d", today)
+        now8 = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 8, 0, 0, 0, 0, -1))
+        now9 = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 9, 0, 0, 0, 0, -1))
+        now10 = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 10, 0, 0, 0, 0, -1))
+        cfg.update(digest_auto=True, digest_hour=9, topics=[
+            {"name": "专题A", "keywords": ["部署"], "groups": [], "min_score": 0, "days": 7}])
+        folder = os.path.join(self.folder, "digests")
+        self.assertIsNone(monitor.maybe_auto_digest(self.con, cfg, now=now8))
+        self.assertFalse(os.path.exists(folder))
+        files = monitor.maybe_auto_digest(self.con, cfg, now=now9)
+        self.assertEqual(len(files), 2)
+        names = [os.path.basename(f) for f in files]
+        self.assertEqual(names, [f"digest-{stamp}.md", f"topic-专题A-{stamp}.md"])
+        with open(files[0], encoding="utf-8") as h:
+            digest = h.read()
+        self.assertIn("QQ 群精品消息日报", digest)
+        self.assertIn("部署教程", digest)
+        with open(files[1], encoding="utf-8") as h:
+            topic = h.read()
+        self.assertTrue(topic.startswith("# 专题日报 · 专题A"))
+        self.assertIn("筛选条件：关键词 部署", topic)
+        self.assertIsNone(monitor.maybe_auto_digest(self.con, cfg, now=now9))
+        os.remove(files[0])
+        cfg["digest_hour"] = "bad"
+        self.assertIsNone(monitor.maybe_auto_digest(self.con, cfg, now=now8))
+        again = monitor.maybe_auto_digest(self.con, cfg, now=now10)
+        self.assertEqual(len(again), 2)
+        self.assertTrue(os.path.isfile(os.path.join(folder, f"digest-{stamp}.md")))
+
+    def test_auto_maintenance_marks_once_per_day(self):
+        cfg = dict(rules.DEFAULT)
+        cfg.update(backup_auto=True, backup_keep=2, digest_auto=True, digest_hour=0, topics=[])
+        saved = dict(monitor._AUTO_MAINTENANCE)
+        monitor._AUTO_MAINTENANCE.update(backup="", digest="")
+        try:
+            monitor.auto_maintenance(self.con, cfg)
+            stamp = time.strftime("%Y%m%d")
+            self.assertEqual(monitor._AUTO_MAINTENANCE, {"backup": stamp, "digest": stamp})
+            bpath = os.path.join(self.folder, "backups", f"qq_monitor_backup_{stamp}.json")
+            dpath = os.path.join(self.folder, "digests", f"digest-{stamp}.md")
+            self.assertTrue(os.path.isfile(bpath))
+            self.assertTrue(os.path.isfile(dpath))
+            with open(bpath, "w", encoding="utf-8") as h:
+                h.write("SENTINEL-B")
+            with open(dpath, "w", encoding="utf-8") as h:
+                h.write("SENTINEL-D")
+            monitor.auto_maintenance(self.con, cfg)
+            self.assertEqual(monitor._AUTO_MAINTENANCE, {"backup": stamp, "digest": stamp})
+            with open(bpath, encoding="utf-8") as h:
+                self.assertEqual(h.read(), "SENTINEL-B")
+            with open(dpath, encoding="utf-8") as h:
+                self.assertEqual(h.read(), "SENTINEL-D")
+        finally:
+            monitor._AUTO_MAINTENANCE.clear()
+            monitor._AUTO_MAINTENANCE.update(saved)
+
+
+
+
+
+class OcrUnitTests(unittest.TestCase):
+    def test_tiny_png_chunks_and_dimensions(self):
+        data = ocr_search._TINY_PNG
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        pos = 8
+        chunks = []
+        while pos < len(data):
+            length = struct.unpack(">I", data[pos:pos + 4])[0]
+            tag = data[pos + 4:pos + 8]
+            body = data[pos + 8:pos + 8 + length]
+            crc = struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])[0]
+            self.assertEqual(crc, zlib.crc32(tag + body) & 0xFFFFFFFF)
+            chunks.append((tag, body))
+            pos += 12 + length
+        self.assertEqual(pos, len(data))
+        self.assertEqual([c[0] for c in chunks], [b"IHDR", b"IDAT", b"IEND"])
+        width, height, depth, color, comp, filt, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
+        self.assertEqual((width, height, depth, color), (24, 24, 8, 2))
+        raw = zlib.decompress(chunks[1][1])
+        self.assertEqual(len(raw), 24 * (1 + 24 * 3))
+
+    def test_base_url_normalization(self):
+        self.assertEqual(ocr_search.base_url({"ocr_url": " http://127.0.0.1:9999/ "}),
+                         "http://127.0.0.1:9999")
+        self.assertEqual(ocr_search.base_url({}), ocr_search.DEFAULT_URL)
+        self.assertEqual(ocr_search.base_url({"ocr_url": "   "}), ocr_search.DEFAULT_URL)
+
+    def test_call_ocr_request_and_response_codes(self):
+        def run(payload, image=b"img", timeout=60):
+            opener = mock.MagicMock()
+            opener.open.return_value = FakeResponse(payload)
+            with mock.patch.object(ocr_search, "_opener", return_value=opener):
+                res = ocr_search._call_ocr("http://127.0.0.1:1224/", image, timeout=timeout)
+            return res, opener
+
+        res, opener = run({"code": 100, "data": [
+            {"text": " 第一行 "}, {"text": ""}, "第二行", {"text": None}, 123]}, timeout=7)
+        self.assertEqual(res, {"ok": True, "text": "第一行\n第二行"})
+        req = opener.open.call_args[0][0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:1224/api/ocr")
+        self.assertEqual(req.get_method(), "POST")
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers["content-type"], "application/json")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body, {"base64": base64.b64encode(b"img").decode("ascii"), "lang": "ch"})
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 7)
+
+        self.assertEqual(run({"code": 100, "data": " 文本内容 "})[0],
+                         {"ok": True, "text": "文本内容"})
+        self.assertEqual(run({"code": 100, "data": [{"text": "x" * 9000}]})[0]["text"],
+                         "x" * 8000)
+        self.assertEqual(run({"code": 100, "data": []})[0], {"ok": True, "text": ""})
+        self.assertEqual(run({"code": 101, "data": ""})[0], {"ok": True, "text": ""})
+        res, _ = run({"code": 500, "data": {"message": "bad"}})
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["error"].startswith("OCR 返回 code=500: "))
+        self.assertIn("bad", res["error"])
+        self.assertEqual(run({"code": 500, "data": "boom"})[0],
+                         {"ok": False, "error": "OCR 返回 code=500: boom"})
+
+    def test_ping_success_failure_and_exception(self):
+        with mock.patch.object(ocr_search, "_call_ocr", return_value={"ok": True, "text": ""}) as call:
+            res = ocr_search.ping({"ocr_url": "http://127.0.0.1:1224"}, timeout=4)
+        self.assertEqual(res, {"ok": True, "url": "http://127.0.0.1:1224", "error": ""})
+        call.assert_called_once_with("http://127.0.0.1:1224", ocr_search._TINY_PNG, timeout=4)
+
+        with mock.patch.object(ocr_search, "_call_ocr", return_value={"ok": False, "error": "x" * 200}):
+            res = ocr_search.ping({"ocr_url": "http://127.0.0.1:1224"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["error"]), 160)
+
+        with mock.patch.object(ocr_search, "_call_ocr", side_effect=OSError("refused")):
+            res = ocr_search.ping({"ocr_url": "http://127.0.0.1:1224"})
+        self.assertEqual(res, {"ok": False, "url": "http://127.0.0.1:1224", "error": "OSError: refused"})
+
+    def test_ocr_one_retry_sleep_and_error_shapes(self):
+        with mock.patch.object(ocr_search, "_prepare_image", return_value=b"img"), \
+                mock.patch.object(ocr_search, "_call_ocr",
+                                  side_effect=[{"ok": False, "error": "e1"}, {"ok": True, "text": "ok"}]) as call, \
+                mock.patch.object(ocr_search.time, "sleep") as sleep:
+            res = ocr_search._ocr_one("http://x", "a.jpg")
+        self.assertEqual(res, {"ok": True, "text": "ok"})
+        self.assertEqual(call.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+
+        with mock.patch.object(ocr_search, "_prepare_image", return_value=b"img"), \
+                mock.patch.object(ocr_search, "_call_ocr",
+                                  side_effect=[{"ok": False, "error": "e1"}, {"ok": False, "error": "e2"}]) as call, \
+                mock.patch.object(ocr_search.time, "sleep") as sleep:
+            res = ocr_search._ocr_one("http://x", "a.jpg")
+        self.assertEqual(res, {"ok": False, "error": "e2"})
+        self.assertEqual(call.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+
+        with mock.patch.object(ocr_search, "_prepare_image", return_value=b"img"), \
+                mock.patch.object(ocr_search, "_call_ocr",
+                                  side_effect=[RuntimeError("boom1"), RuntimeError("boom2")]), \
+                mock.patch.object(ocr_search.time, "sleep") as sleep:
+            res = ocr_search._ocr_one("http://x", "a.jpg")
+        self.assertEqual(res, {"ok": False, "error": "RuntimeError: boom2"})
+        sleep.assert_called_once_with(0.25)
+
+        with mock.patch.object(ocr_search, "_prepare_image", side_effect=OSError("gone")), \
+                mock.patch.object(ocr_search, "_call_ocr") as call:
+            res = ocr_search._ocr_one("http://x", "a.jpg")
+        self.assertEqual(res, {"ok": False, "error": "读取图片失败：gone"})
+        call.assert_not_called()
+
+    def test_prepare_image_small_and_large_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            small = os.path.join(folder, "small.jpg")
+            with open(small, "wb") as handle:
+                handle.write(b"abc")
+            self.assertEqual(ocr_search._prepare_image(small), b"abc")
+            big = os.path.join(folder, "big.jpg")
+            payload = b"\x00" * (2 * 1024 * 1024 + 1)
+            with open(big, "wb") as handle:
+                handle.write(payload)
+            with mock.patch.object(media_cache, "FFMPEG", ""), \
+                    mock.patch.object(ocr_search.shutil, "which", return_value=None):
+                self.assertEqual(ocr_search._prepare_image(big), payload)
+
+    def test_stats_candidates_remaining_and_search(self):
+        con = _ocr_db()
+        ocr_search.ensure_schema(con)
+        now = int(time.time())
+        hashes = {"h1": "11" * 16, "h2": "22" * 16, "h3": "33" * 16, "h4": "44" * 16,
+                  "h5": "55" * 16, "h6": "66" * 16, "h7": "77" * 16, "h8": "88" * 16}
+        rows = [
+            (hashes["h1"], ".jpg", 10, now - 100),
+            (hashes["h2"], ".png", 10, now - 50),
+            (hashes["h3"], ".gif", 10, now - 10),
+            (hashes["h4"], ".txt", 10, now),
+            (hashes["h5"], ".jpg", 10, now - 5 * 86400),
+            (hashes["h6"], ".jpg", 10, now - 20),
+            (hashes["h7"], ".jpg", 10, now - 200 * 86400),
+            (hashes["h8"], ".jpg", 10, now - 100),
+        ]
+        con.executemany("insert into media(hash,ext,bytes,mtime) values(?,?,?,?)", rows)
+        con.executemany(
+            "insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+            [(hashes["h5"], "发票号码 12345", "ok", "umi-ocr", now),
+             (hashes["h6"], "", "error", "umi-ocr", now),
+             (hashes["h8"], "关联缺失", "ok", "umi-ocr", now)])
+        con.execute("insert into grp(code,name) values(123,'测试群')")
+        con.execute("insert into person(uid,nick) values('u1','小王')")
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(25,999,100,'u1','旧图')")
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(30,123,200,'u1','新图')")
+        con.execute("insert into msg_media(rowid,idx,hash,kind,ext) values(25,0,?,'image','.jpg')",
+                    (hashes["h5"],))
+        con.execute("insert into msg_media(rowid,idx,hash,kind,ext) values(30,0,?,'image','.jpg')",
+                    (hashes["h5"],))
+        con.commit()
+        self.assertEqual(ocr_search.stats(con),
+                         {"total": 7, "done": 2, "with_text": 2, "failed": 1, "pending": 4})
+        self.assertEqual(ocr_search.group_pending(con), 4)
+        self.assertEqual(ocr_search.remaining(con), 4)
+        self.assertEqual(ocr_search.remaining(con, force=True), 5)
+        self.assertEqual(ocr_search.remaining(con, days=1), 3)
+
+        def cand(**kwargs):
+            return [r["hash"] for r in ocr_search._candidate_rows(con, **kwargs)]
+
+        self.assertEqual(cand(), [hashes["h3"], hashes["h2"], hashes["h1"], hashes["h7"]])
+        self.assertEqual(cand(limit=2), [hashes["h3"], hashes["h2"]])
+        self.assertEqual(cand(force=True), [hashes["h3"], hashes["h2"], hashes["h1"],
+                                            hashes["h7"], hashes["h6"]])
+        self.assertEqual(cand(days=1), [hashes["h3"], hashes["h2"], hashes["h1"]])
+        self.assertEqual(cand(force=True, days=1), [hashes["h3"], hashes["h2"],
+                                                    hashes["h1"], hashes["h6"]])
+
+        found = ocr_search.search(con, "号码", days=30)
+        self.assertEqual(len(found), 1)
+        item = found[0]
+        self.assertEqual(item["rowid"], "30")
+        self.assertEqual(item["code"], 123)
+        self.assertEqual(item["ts"], 200)
+        self.assertEqual(item["name"], "测试群")
+        self.assertEqual(item["who"], "小王")
+        self.assertIn("发票号码 12345", item["text"])
+        self.assertEqual(ocr_search.search(con, "号码", days=1), [])
+        self.assertEqual(len(ocr_search.search(con, "号码", days=9999)), 1)
+        orphan = ocr_search.search(con, "关联")
+        self.assertEqual(len(orphan), 1)
+        self.assertEqual((orphan[0]["rowid"], orphan[0]["ts"], orphan[0]["code"],
+                          orphan[0]["name"], orphan[0]["who"]), (None, 0, None, None, None))
+        self.assertEqual(ocr_search.search(con, "", days=30), [])
+        self.assertEqual(ocr_search.search(con, "不存在的词", days=30), [])
+        con.execute("drop table media_ocr")
+        con.commit()
+        self.assertEqual(ocr_search.search(con, "号码", days=30), [])
+        empty = _ocr_db()
+        self.assertEqual(ocr_search.stats(empty),
+                         {"total": 0, "done": 0, "with_text": 0, "failed": 0, "pending": 0})
+
+    def _scan_db(self):
+        con = _ocr_db()
+        now = int(time.time())
+        self.h = {"h1": "a1" * 16, "h2": "b2" * 16, "h3": "c3" * 16,
+                  "h6": "d6" * 16, "h7": "e7" * 16}
+        con.executemany("insert into media(hash,ext,bytes,mtime) values(?,?,?,?)", [
+            (self.h["h1"], ".jpg", 10, now - 30),
+            (self.h["h2"], ".png", 10, now - 20),
+            (self.h["h3"], ".gif", 10, now - 10),
+            (self.h["h6"], ".jpg", 10, now - 5),
+            (self.h["h7"], ".jpg", 10, now - 200 * 86400),
+        ])
+        ocr_search.ensure_schema(con)
+        con.execute("insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+                    (self.h["h6"], "", "error", "umi-ocr", now))
+        con.commit()
+        return con
+
+    def _scan_paths(self, folder, include_h3=False):
+        names = {"h1": "img1.jpg", "h2": "img2.png", "h3": "img3.gif",
+                 "h6": "img6.jpg", "h7": "img7.jpg"}
+        paths = {}
+        for key, name in names.items():
+            path = os.path.join(folder, name)
+            if key != "h3" or include_h3:
+                with open(path, "wb") as handle:
+                    handle.write(b"img")
+            paths[self.h[key]] = path
+        return paths
+
+    def test_scan_unreachable_service_aborts_without_writing(self):
+        cfg = {"ocr_url": "http://127.0.0.1:1224"}
+        con = self._scan_db()
+        with tempfile.TemporaryDirectory() as folder:
+            paths = self._scan_paths(folder)
+            with mock.patch.object(msg_media, "media_file_path",
+                                   side_effect=lambda h, e, p="": paths[h]), \
+                    mock.patch.object(ocr_search, "ping",
+                                      return_value={"ok": False, "url": cfg["ocr_url"],
+                                                    "error": "ConnectionRefusedError: refused"}) as ping, \
+                    mock.patch.object(ocr_search, "_ocr_one") as ocr:
+                res = ocr_search.scan(con, cfg, limit=2)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["processed"], 0)
+        self.assertIn("连不上本机 OCR 服务（http://127.0.0.1:1224）：先启动 Umi-OCR 并打开 HTTP 接口。",
+                      res["error"])
+        self.assertIn("refused", res["error"])
+        self.assertEqual(res["remaining"], 4)
+        ping.assert_called_once_with(cfg, timeout=3)
+        ocr.assert_not_called()
+        self.assertEqual(con.execute("select count(*) from media_ocr").fetchone()[0], 1)
+
+    def test_scan_processes_candidates_records_errors_and_force_retries(self):
+        cfg = {"ocr_url": "http://127.0.0.1:1224"}
+        con = self._scan_db()
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as folder:
+            paths = self._scan_paths(folder)
+            p1, p2 = paths[self.h["h1"]], paths[self.h["h2"]]
+            with mock.patch.object(msg_media, "media_file_path",
+                                   side_effect=lambda h, e, p="": paths[h]), \
+                    mock.patch.object(ocr_search, "ping",
+                                      return_value={"ok": True, "url": cfg["ocr_url"], "error": ""}), \
+                    mock.patch.object(ocr_search, "_ocr_one",
+                                      side_effect=lambda url, path: {"ok": True,
+                                                                     "text": "编号 123" if path == p1 else "编号 456"}) as ocr:
+                res = ocr_search.scan(con, cfg, limit=3)
+            self.assertTrue(res["ok"])
+            self.assertEqual((res["processed"], res["with_text"], res["empty"], res["failed"]),
+                             (3, 2, 0, 1))
+            self.assertEqual(res["errors"], ["c3c3c3c3: 图片缓存文件不在本机"])
+            self.assertEqual(res["remaining"], 1)
+            self.assertEqual(ocr.call_count, 2)
+            stored = {r["hash"]: (r["status"], r["text"], r["engine"])
+                      for r in con.execute("select hash,status,text,engine from media_ocr")}
+            self.assertEqual(stored[self.h["h1"]], ("ok", "编号 123", "umi-ocr"))
+            self.assertEqual(stored[self.h["h2"]], ("ok", "编号 456", "umi-ocr"))
+            self.assertEqual(stored[self.h["h3"]], ("error", "", "umi-ocr"))
+            self.assertEqual(ocr_search.stats(con),
+                             {"total": 5, "done": 2, "with_text": 2, "failed": 2, "pending": 1})
+
+            paths = self._scan_paths(folder, include_h3=True)
+            with mock.patch.object(msg_media, "media_file_path",
+                                   side_effect=lambda h, e, p="": paths[h]), \
+                    mock.patch.object(ocr_search, "ping",
+                                      return_value={"ok": True, "url": cfg["ocr_url"], "error": ""}), \
+                    mock.patch.object(ocr_search, "_ocr_one",
+                                      return_value={"ok": True, "text": "重试成功"}) as ocr2:
+                res = ocr_search.scan(con, cfg, limit=10, force=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual((res["processed"], res["with_text"], res["failed"]), (3, 3, 0))
+            self.assertEqual(res["errors"], [])
+            self.assertEqual(res["remaining"], 0)
+            self.assertEqual(ocr2.call_count, 3)
+            stored = {r["hash"]: (r["status"], r["text"])
+                      for r in con.execute("select hash,status,text from media_ocr")}
+            self.assertEqual(len(stored), 5)
+            self.assertEqual(stored[self.h["h1"]], ("ok", "编号 123"))
+            self.assertEqual(stored[self.h["h2"]], ("ok", "编号 456"))
+            for key in ("h3", "h6", "h7"):
+                self.assertEqual(stored[self.h[key]], ("ok", "重试成功"))
+            self.assertEqual(ocr_search.stats(con),
+                             {"total": 5, "done": 5, "with_text": 5, "failed": 0, "pending": 0})
+
+    def test_scan_no_candidates_skips_ping(self):
+        cfg = {"ocr_url": "http://127.0.0.1:1224"}
+        con = _ocr_db()
+        with mock.patch.object(ocr_search, "ping") as ping, \
+                mock.patch.object(ocr_search, "_ocr_one") as ocr:
+            res = ocr_search.scan(con, cfg)
+        self.assertEqual(res, {"ok": True, "processed": 0, "with_text": 0, "empty": 0,
+                               "failed": 0, "remaining": 0, "errors": [], "url": cfg["ocr_url"]})
+        ping.assert_not_called()
+        ocr.assert_not_called()
+
+
+class OcrRouteTests(FeatureBase):
+    def setUp(self):
+        super().setUp()
+        self.make_db()
+        self.h = "ab" * 16
+        self.img_path = os.path.join(self.folder, "img.jpg")
+        with open(self.img_path, "wb") as handle:
+            handle.write(b"fake-image")
+        now = int(time.time())
+        con = self._open_db()
+        ocr_search.ensure_schema(con)
+        con.execute("insert into media(hash,ext,bytes,mtime,path) values(?,?,?,?,?)",
+                    (self.h, ".jpg", 10, now, ""))
+        con.execute("insert into msg(rowid,code,ts,uid,text) values(1,123,?,'u1','图')", (now,))
+        con.execute("insert into msg_media(rowid,idx,hash,kind,ext) values(1,0,?,'image','.jpg')",
+                    (self.h,))
+        con.execute("insert into grp(code,name) values(123,'测试群')")
+        con.execute("insert into person(uid,nick) values('u1','甲')")
+        con.commit()
+        con.close()
+
+    def _post(self, path, payload):
+        return panel.local_request(
+            "POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def test_scan_route_failure_success_and_missing_db(self):
+        with mock.patch.object(msg_media, "media_file_path", return_value=self.img_path), \
+                mock.patch.object(ocr_search, "ping",
+                                  return_value={"ok": False, "url": ocr_search.DEFAULT_URL,
+                                                "error": "ConnectionRefusedError: refused"}), \
+                mock.patch.object(ocr_search, "_ocr_one") as ocr:
+            status, _h, body = self._post("/api/ocr/scan", {"limit": 1})
+        self.assertEqual(status, 502)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["processed"], 0)
+        self.assertIn("连不上", data["error"])
+        self.assertEqual(data["remaining"], 1)
+        ocr.assert_not_called()
+
+        with mock.patch.object(msg_media, "media_file_path", return_value=self.img_path), \
+                mock.patch.object(ocr_search, "ping",
+                                  return_value={"ok": True, "url": ocr_search.DEFAULT_URL, "error": ""}), \
+                mock.patch.object(ocr_search, "_ocr_one",
+                                  return_value={"ok": True, "text": "识别成功 123"}):
+            status, _h, body = self._post("/api/ocr/scan", {"limit": 1})
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual((data["processed"], data["with_text"], data["failed"], data["remaining"]),
+                         (1, 1, 0, 0))
+        con = self._open_db()
+        row = con.execute("select text,status,engine from media_ocr where hash=?",
+                          (self.h,)).fetchone()
+        self.assertEqual(tuple(row), ("识别成功 123", "ok", "umi-ocr"))
+        con.close()
+        with mock.patch.object(panel, "DB", os.path.join(self.folder, "missing.sqlite")):
+            status, _h, body = self._post("/api/ocr/scan", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "还没有工作库，先完成首次导出")
+
+    def test_ocr_get_info_search_and_ping_flag(self):
+        now = int(time.time())
+        con = self._open_db()
+        con.execute("insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+                    (self.h, "识别成功 123", "ok", "umi-ocr", now))
+        con.commit()
+        con.close()
+        with mock.patch.object(ocr_search, "ping") as ping:
+            status, _h, body = panel.local_request(
+                "GET", "/api/ocr?days=30&q=" + quote("识别成功"))
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        ping.assert_not_called()
+        self.assertEqual((data["total"], data["done"], data["with_text"], data["failed"],
+                          data["pending"]), (1, 1, 1, 0, 0))
+        self.assertEqual(data["url"], ocr_search.DEFAULT_URL)
+        self.assertNotIn("service", data)
+        self.assertEqual(len(data["items"]), 1)
+        item = data["items"][0]
+        self.assertEqual((item["rowid"], item["code"], item["name"], item["who"]),
+                         ("1", 123, "测试群", "甲"))
+        self.assertIn("识别成功", item["text"])
+        with mock.patch.object(ocr_search, "ping",
+                               return_value={"ok": True, "url": ocr_search.DEFAULT_URL, "error": ""}) as ping2:
+            status, _h, body = panel.local_request("GET", "/api/ocr?ping=1&days=30")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["service"]["ok"])
+        self.assertEqual(ping2.call_args.kwargs["timeout"], 2)
+
+    def test_health_reports_ocr_index_status(self):
+        now = int(time.time())
+        con = self._open_db()
+        con.execute("insert into media_ocr(hash,text,status,engine,updated) values(?,?,?,?,?)",
+                    (self.h, "", "error", "umi-ocr", now))
+        con.commit()
+        status = {"running": True, "last_poll": "10:00", "lag": 1, "key_present": True}
+        kwargs = dict(
+            q_status=mock.MagicMock(return_value=status),
+            active_provider=mock.MagicMock(return_value={"base": "https://example.invalid/v1",
+                                                         "model": "x"}),
+            stats=mock.MagicMock(return_value={"files": 0, "bytes": 0, "limit_bytes": 1048576}),
+        )
+        with mock.patch.object(panel, "q_status", kwargs["q_status"]), \
+                mock.patch.object(panel, "active_provider", kwargs["active_provider"]), \
+                mock.patch.object(media_cache, "stats", kwargs["stats"]), \
+                mock.patch.object(voice_asr, "MODEL_DIR", os.path.join(self.folder, "voice_models")):
+            report = report_features.health(con, dict(rules.DEFAULT))
+            img = next(c for c in report["checks"] if c["name"] == "图片文字索引")
+            self.assertFalse(img["ok"])
+            self.assertEqual(img["detail"], "已识别 0 / 1 张，失败 1 张")
+            self.assertEqual(img["hint"], "图片墙里点「识别新图文字」可按需补齐")
+            con.execute("update media_ocr set status='ok', text='识别成功' where hash=?", (self.h,))
+            con.commit()
+            report = report_features.health(con, dict(rules.DEFAULT))
+            img = next(c for c in report["checks"] if c["name"] == "图片文字索引")
+        self.assertTrue(img["ok"])
+        self.assertEqual(img["detail"], "已识别 1 / 1 张")
 
 
 if __name__ == "__main__":

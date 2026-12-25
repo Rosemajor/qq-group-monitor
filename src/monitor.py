@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db_watch  # noqa: E402
 import model  # noqa: E402
 import msg_media  # noqa: E402
+import report_features  # noqa: E402
 import rules  # noqa: E402
 import user_features  # noqa: E402
 import poll_once  # noqa: E402
@@ -48,6 +49,11 @@ def ensure_schema(db):
         ts integer primary key, added integer, cand integer, hits integer,
         lag integer, secs real, note text);
     """)
+    cand_cols = {r[1] for r in db.execute("pragma table_info(cand)")}
+    if "tries" not in cand_cols:
+        db.execute("alter table cand add column tries integer not null default 0")
+    if "err" not in cand_cols:
+        db.execute("alter table cand add column err text not null default ''")
     user_features.ensure_schema(db)
     db.commit()
 
@@ -141,9 +147,25 @@ def day_start(ts=None):
     return int(time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1)))
 
 
+MAX_JUDGE_TRIES = 3
+
+
+def _count_pending(db):
+    return db.execute("select count(*) from cand where judged=0").fetchone()[0]
+
+
+def _mark_attempt_failed(db, rowid, reason):
+    db.execute(
+        """update cand set tries=tries+1, err=?,
+                  judged=case when tries+1>=? then -1 else 0 end
+           where rowid=? and judged=0""",
+        (str(reason)[:200], MAX_JUDGE_TRIES, rowid))
+
+
 def judge_pending(db, cfg, max_calls=None):
-    pending = db.execute("select count(*) from cand where judged=0").fetchone()[0]
+    pending = _count_pending(db)
     calls = new_hits = 0
+    prompt = model.prompt_for(cfg)
     while pending and (max_calls is None or calls < max_calls):
         batch = db.execute("select rowid,code,name,who,text from cand where judged=0 "
                            "order by ts desc limit ?", (cfg["batch"],)).fetchall()
@@ -151,27 +173,46 @@ def judge_pending(db, cfg, max_calls=None):
             break
         t0 = time.time()
         try:
-            results, timings = model.judge([(b[2], b[3], b[4]) for b in batch])
+            results, timings = model.judge([(b[2], b[3], b[4]) for b in batch],
+                                           prompt=prompt)
+        except model.ParseError as exc:
+            reason = str(exc)[:120]
+            for b in batch:
+                _mark_attempt_failed(db, b[0], reason)
+            pending = _count_pending(db)
+            db.execute("insert or replace into runlog values(?,?,?,?,?,?,?)",
+                       (int(time.time()), 0, pending, 0, None, round(time.time() - t0, 2),
+                        "模型返回无法解析:" + reason[:40]))
+            db.commit()
+            print(f"  模型返回无法解析：{reason}，本批记失败待重试", flush=True)
+            return calls, pending, False, new_hits
         except Exception as exc:
             db.execute("insert or replace into runlog values(?,?,?,?,?,?,?)",
-                       (int(time.time()), 0, pending, 0, None, 0, "模型不可用:" + str(exc)[:60]))
+                       (int(time.time()), 0, pending, 0, None, 0,
+                        "模型不可用:" + str(exc)[:60]))
             db.commit()
             print(f"  模型调用失败：{type(exc).__name__} {str(exc)[:80]}，本轮先跳过", flush=True)
             return calls, pending, False, new_hits
         cost = time.time() - t0
         good = 0
         for b, r in zip(batch, results):
-            db.execute("update cand set judged=1, score=?, why=? where rowid=?",
+            if r.get("missing"):
+                _mark_attempt_failed(db, b[0], "模型漏答或条目格式不对")
+                continue
+            db.execute("update cand set judged=1, score=?, why=?, err='' where rowid=?",
                        (r["score"], r["why"], b[0]))
             if r["score"] >= rules.group_options(cfg, b[1])["score_min"]:
-                db.execute("insert or replace into hit(rowid,code,name,ts,who,text,score,why,sig) "
-                           "select rowid,code,name,ts,who,text,?,?,sig from cand where rowid=?",
-                           (r["score"], r["why"], b[0]))
+                db.execute(
+                    "insert into hit(rowid,code,name,ts,who,text,score,why,sig) "
+                    "select rowid,code,name,ts,who,text,?,?,sig from cand where rowid=? "
+                    "on conflict(rowid) do update set score=excluded.score, "
+                    "why=excluded.why, text=excluded.text, sig=excluded.sig",
+                    (r["score"], r["why"], b[0]))
                 good += 1
         db.commit()
         new_hits += good
         calls += 1
-        pending -= len(batch)
+        pending = _count_pending(db)
         print(f"  批次{calls}：{len(batch)} 条 / {cost:.1f}s / 过线 {good} 条", flush=True)
     return calls, pending, True, new_hits
 
@@ -245,6 +286,7 @@ def write_status(db, cfg, data):
     today = day_start()
     data["hits_today"] = db.execute("select count(*) from hit where ts>=?", (today,)).fetchone()[0]
     data["pending"] = db.execute("select count(*) from cand where judged=0").fetchone()[0]
+    data["failed"] = db.execute("select count(*) from cand where judged=-1").fetchone()[0]
     data["queue_total"] = db.execute("select count(*) from cand").fetchone()[0]
     data["hits_total"] = db.execute("select count(*) from hit").fetchone()[0]
     data["score_min"] = cfg["score_min"]
@@ -254,6 +296,68 @@ def write_status(db, cfg, data):
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(data, handle, ensure_ascii=False, indent=1)
     os.replace(tmp, STATUS)
+
+
+def maybe_auto_backup(db, cfg, today=None):
+    """每天最多写一份整理数据自动备份到 work/backups，保留最近 backup_keep 份。"""
+    if not cfg.get("backup_auto"):
+        return None
+    stamp = today or time.strftime("%Y%m%d")
+    folder = os.path.join(rules.WORK, "backups")
+    path = os.path.join(folder, f"qq_monitor_backup_{stamp}.json")
+    if os.path.exists(path):
+        return None
+    os.makedirs(folder, exist_ok=True)
+    data = report_features.build_backup(db, cfg)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    try:
+        keep = max(1, min(60, int(cfg.get("backup_keep") or 7)))
+    except (TypeError, ValueError):
+        keep = 7
+    files = sorted(f for f in os.listdir(folder)
+                   if f.startswith("qq_monitor_backup_") and f.endswith(".json"))
+    for name in files[:-keep]:
+        try:
+            os.remove(os.path.join(folder, name))
+        except OSError:
+            pass
+    return path
+
+
+def maybe_auto_digest(db, cfg, now=None):
+    """到达设定小时且今天还没写时，生成日报与专题日报到 work/digests。"""
+    if not cfg.get("digest_auto"):
+        return None
+    now = time.time() if now is None else now
+    t = time.localtime(now)
+    try:
+        hour = max(0, min(23, int(cfg.get("digest_hour") if cfg.get("digest_hour") is not None else 9)))
+    except (TypeError, ValueError):
+        hour = 9
+    if t.tm_hour < hour:
+        return None
+    stamp = time.strftime("%Y%m%d", t)
+    folder = os.path.join(rules.WORK, "digests")
+    path = os.path.join(folder, f"digest-{stamp}.md")
+    if os.path.exists(path):
+        return None
+    return report_features.write_daily_digest(db, cfg, folder, date_stamp=stamp, now=now)
+
+
+def auto_maintenance(db, cfg):
+    stamp = time.strftime("%Y%m%d")
+    if _AUTO_MAINTENANCE.get("backup") != stamp:
+        if maybe_auto_backup(db, cfg, stamp):
+            _AUTO_MAINTENANCE["backup"] = stamp
+    if _AUTO_MAINTENANCE.get("digest") != stamp:
+        if maybe_auto_digest(db, cfg):
+            _AUTO_MAINTENANCE["digest"] = stamp
+
+
+_AUTO_MAINTENANCE = {"backup": "", "digest": ""}
 
 
 def main():
@@ -338,7 +442,12 @@ def main():
             t0 = time.time()
             cfg = rules.load()
             msg_media.refresh_paths()
-            filt = rules.Filter(cfg)
+            filt.cfg = cfg
+            try:
+                auto_maintenance(db, cfg)
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] 自动维护异常：{type(exc).__name__} {exc}",
+                      flush=True)
             changed = watcher.consume()
             if not first and not changed:
                 timeout = 1.0 if judge_future or db.execute("select 1 from cand where judged=0 limit 1").fetchone() else cfg["poll_seconds"]

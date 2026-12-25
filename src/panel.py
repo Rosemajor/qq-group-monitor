@@ -35,7 +35,9 @@ DAYS = {"1": 1, "3": 3, "7": 7, "30": 30, "9999": 9999}
 
 import comfy  # noqa: E402
 import media_cache  # noqa: E402
+import model  # noqa: E402
 import msg_media  # noqa: E402
+import ocr_search  # noqa: E402
 import qq_paths  # noqa: E402
 import report_features  # noqa: E402
 import rules  # noqa: E402
@@ -111,22 +113,35 @@ def since_of(days):
     return 0 if value == 9999 else time.time() - value * 86400
 
 
+def _int_param(qs, key, default=0):
+    try:
+        return int((qs.get(key) or [default])[0])
+    except (TypeError, ValueError):
+        return default
+
+
 def q_hits(qs):
     db = ro_db()
     try:
-        group = max(0, int(qs.get("group", ["0"])[0]))
-        min_score = max(0, min(100, int(qs.get("min", ["0"])[0])))
+        group = max(0, _int_param(qs, "group"))
+        min_score = max(0, min(100, _int_param(qs, "min")))
         kw = qs.get("q", [""])[0].strip()
-        offset = max(0, int(qs.get("offset", ["0"])[0]))
+        offset = max(0, _int_param(qs, "offset"))
         where, args = ["h.ts >= ?", "h.score >= ?"], [since_of(qs.get("days", ["7"])[0]), min_score]
         if group:
             where.append("h.code = ?")
             args.append(group)
         if kw:
             # 当前 SQLite 的 unicode61 把中文按整句切词，无法可靠做任意子串搜索；
-            # 精品/候选只有数千行，LIKE 反而快且符合“搜正文/理由”的预期。
-            where.append("(h.text LIKE ? OR h.why LIKE ?)")
-            args += [f"%{kw}%", f"%{kw}%"]
+            # 精品/候选只有数千行，LIKE 反而快且符合“搜正文/理由/图片文字”的预期。
+            if ocr_search.table_exists(db):
+                where.append("(h.text LIKE ? OR h.why LIKE ? OR EXISTS ("
+                             "SELECT 1 FROM msg_media mm JOIN media_ocr mo ON mo.hash = mm.hash "
+                             "WHERE mm.rowid = h.rowid AND mo.status = 'ok' AND mo.text LIKE ?))")
+                args += [f"%{kw}%", f"%{kw}%", f"%{kw}%"]
+            else:
+                where.append("(h.text LIKE ? OR h.why LIKE ?)")
+                args += [f"%{kw}%", f"%{kw}%"]
         if qs.get("starred", ["0"])[0] == "1":
             where.append("coalesce(us.starred,0)=1")
         if qs.get("unread", ["0"])[0] == "1":
@@ -139,14 +154,52 @@ def q_hits(qs):
         if feedback in ("1", "-1"):
             where.append("coalesce(us.feedback,0)=?")
             args.append(int(feedback))
-        args += [offset]
+        who = qs.get("who", [""])[0].strip()
+        if who:
+            where.append("coalesce(h.who,'') LIKE ?")
+            args.append(f"%{who}%")
+        note = qs.get("note", [""])[0].strip()
+        if note:
+            where.append("coalesce(us.note,'') LIKE ?")
+            args.append(f"%{note}%")
+        date_from = qs.get("date_from", [""])[0].strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_from):
+            try:
+                start = time.mktime(time.strptime(date_from, "%Y-%m-%d"))
+            except ValueError:
+                start = None
+            if start is not None:
+                where.append("h.ts >= ?")
+                args.append(start)
+        date_to = qs.get("date_to", [""])[0].strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_to):
+            try:
+                end = time.mktime(time.strptime(date_to, "%Y-%m-%d")) + 86400
+            except ValueError:
+                end = None
+            if end is not None:
+                where.append("h.ts < ?")
+                args.append(end)
+        before_ts = _int_param(qs, "before_ts", 0)
+        before_rowid = _int_param(qs, "before_rowid", 0)
+        if before_ts > 0:
+            if before_rowid > 0:
+                where.append("(h.ts < ? OR (h.ts = ? AND h.rowid < ?))")
+                args += [before_ts, before_ts, before_rowid]
+            else:
+                where.append("h.ts < ?")
+                args.append(before_ts)
+            tail = " order by h.ts desc, h.rowid desc limit 50"
+        else:
+            args.append(offset)
+            tail = " order by h.ts desc, h.rowid desc limit 50 offset ?"
         rows = as_rows(db.execute(
             f"""select h.rowid,h.code,h.name,h.ts,h.who,h.text,h.score,h.why,h.sig,p.uin
                 from hit h
                 left join cand c on c.rowid = h.rowid
                 left join person p on p.uid = c.uid
                 left join user_msg_state us on us.rowid = h.rowid
-                where {' and '.join(where)} order by h.ts desc limit 50 offset ?""", args))
+                where {' and '.join(where)}{tail}""", args))
         user_features.attach_state(db, rows)
         voice_attach_rows(db, rows)
         for row in rows:
@@ -172,18 +225,42 @@ def q_group_rules(qs=None):
 def q_new_hits(qs):
     db = ro_db()
     try:
-        after = max(0, int(qs.get("after", ["0"])[0]))
-        min_score = max(0, min(100, int(qs.get("min", ["85"])[0])))
+        after = max(0, _int_param(qs, "after"))
+        min_score = max(0, min(100, _int_param(qs, "min", 85)))
         groups = [int(x) for x in qs.get("groups", [""])[0].split(",") if x.strip().isdigit()]
-        where, args = ["h.rowid>?", "h.score>=?"], [after, min_score]
-        if groups:
-            where.append(f"h.code in ({','.join('?' for _ in groups)})")
-            args += groups
-        rows = [dict(r) for r in db.execute(
-            f"""select h.rowid,h.code,h.name,h.ts,h.who,h.text,h.score,h.why,h.sig
-                from hit h where {' and '.join(where)} order by h.rowid limit 20""", args).fetchall()]
-        for row in rows:
-            row["rowid"] = str(row["rowid"])
+        has_notify = bool(db.execute(
+            "select 1 from sqlite_master where type='table' and name='hit_notify'").fetchone())
+        if (qs.get("baseline") or ["0"])[0] == "1":
+            if has_notify:
+                max_seq = int(db.execute(
+                    "select coalesce(max(seq),0) from hit_notify").fetchone()[0])
+            else:
+                max_seq = int(db.execute(
+                    "select coalesce(max(rowid),0) from hit").fetchone()[0])
+            return [{"seq": max_seq, "baseline": True}]
+        if has_notify:
+            where, args = ["n.seq>?", "h.score>=?"], [after, min_score]
+            if groups:
+                where.append(f"h.code in ({','.join('?' for _ in groups)})")
+                args += groups
+            rows = [dict(r) for r in db.execute(
+                f"""select n.seq, h.rowid,h.code,h.name,h.ts,h.who,h.text,h.score,h.why,h.sig
+                    from hit_notify n join hit h on h.rowid=n.hit_rowid
+                    where {' and '.join(where)} order by n.seq limit 20""", args).fetchall()]
+            for row in rows:
+                row["seq"] = int(row["seq"])
+                row["rowid"] = str(row["rowid"])
+        else:
+            where, args = ["h.rowid>?", "h.score>=?"], [after, min_score]
+            if groups:
+                where.append(f"h.code in ({','.join('?' for _ in groups)})")
+                args += groups
+            rows = [dict(r) for r in db.execute(
+                f"""select h.rowid,h.code,h.name,h.ts,h.who,h.text,h.score,h.why,h.sig
+                    from hit h where {' and '.join(where)} order by h.rowid limit 20""", args).fetchall()]
+            for row in rows:
+                row["seq"] = int(row["rowid"])
+                row["rowid"] = str(row["rowid"])
         user_features.attach_state(db, rows)
         voice_attach_rows(db, rows)
         return rows
@@ -216,9 +293,11 @@ def q_report(qs):
 def q_export(qs):
     db = ro_db()
     try:
+        raw_ids = (qs.get("rowids") or [""])[0]
+        ids = [x.strip() for x in raw_ids.split(",") if x.strip().isdigit()]
         body, ctype, ext = report_features.export_rows(
-            db, int((qs.get("days") or ["7"])[0]), int((qs.get("min") or ["0"])[0]),
-            int((qs.get("group") or ["0"])[0]), (qs.get("fmt") or ["csv"])[0])
+            db, _int_param(qs, "days", 7), _int_param(qs, "min", 0),
+            _int_param(qs, "group", 0), (qs.get("fmt") or ["csv"])[0], rowids=ids or None)
         return body, ctype, ext
     finally:
         db.close()
@@ -232,14 +311,414 @@ def backup_provider(provider):
 def q_backup(qs=None):
     db = ro_db()
     try:
-        data = report_features.backup_state(db)
-        data["config"] = load_cfg()
         providers = load_providers()
-        data["providers"] = [backup_provider(p) for p in providers["providers"]]
-        data["active_provider"] = providers.get("active")
+        data = report_features.build_backup(
+            db, cfg=load_cfg(),
+            providers=[backup_provider(p) for p in providers["providers"]],
+            active_provider=providers.get("active"))
         return json.dumps(data, ensure_ascii=False, indent=2), "application/json; charset=utf-8", "json"
     finally:
         db.close()
+
+
+def _cand_columns(db):
+    try:
+        return {r[1] for r in db.execute("pragma table_info(cand)")}
+    except sqlite3.Error:
+        return set()
+
+
+def _ensure_cand_columns(db):
+    cols = _cand_columns(db)
+    if "tries" not in cols:
+        db.execute("alter table cand add column tries integer not null default 0")
+    if "err" not in cols:
+        db.execute("alter table cand add column err text not null default ''")
+
+
+def q_workbench(qs=None):
+    qs = qs or {}
+    status = (qs.get("status") or ["failed"])[0]
+    if status not in ("failed", "pending", "done"):
+        status = "failed"
+    judged = {"failed": -1, "pending": 0, "done": 1}[status]
+    limit = max(1, min(200, _int_param(qs, "limit", 50)))
+    offset = max(0, _int_param(qs, "offset", 0))
+    db = ro_db()
+    try:
+        cols = _cand_columns(db)
+        tries_sql = "coalesce(tries,0)" if "tries" in cols else "0"
+        err_sql = "coalesce(err,'')" if "err" in cols else "''"
+        counts = {
+            "pending": db.execute("select count(*) from cand where judged=0").fetchone()[0],
+            "failed": db.execute("select count(*) from cand where judged=-1").fetchone()[0],
+            "done": db.execute("select count(*) from cand where judged=1").fetchone()[0],
+            "hits": db.execute("select count(*) from hit").fetchone()[0],
+        }
+        raw_rows = [dict(r) for r in db.execute(
+            f"""select rowid,code,name,ts,uid,who,text,sig,judged,
+                       coalesce(score,0) score,coalesce(why,'') why,
+                       {tries_sql} tries,{err_sql} err
+                from cand where judged=? order by ts desc limit ? offset ?""",
+            (judged, limit, offset)).fetchall()]
+    finally:
+        db.close()
+    rows = []
+    for row in raw_rows:
+        row["rowid"] = str(row["rowid"])
+        row["ts"] = int(row.get("ts") or 0)
+        row["gname"] = row.get("name") or str(row.get("code") or "")
+        rows.append(row)
+    cfg = load_cfg()
+    return {"counts": counts, "status": status, "rows": rows,
+            "prompt": str(cfg.get("score_prompt") or ""),
+            "default_prompt": model.PROMPT_HEAD,
+            "model": {"base": model.BASE,
+                      "name": os.environ.get("LLAMA_MODEL", "local-model")},
+            "score_min": int(cfg.get("score_min") or 62)}
+
+
+def score_requeue(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("请求必须是对象")
+    if not os.path.exists(DB):
+        raise ValueError("还没有工作库，先完成首次导出")
+    all_failed = bool(payload.get("all"))
+    ids = []
+    for value in payload.get("rowids") or []:
+        try:
+            rid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if rid > 0 and rid not in ids:
+            ids.append(rid)
+    if not all_failed and not ids:
+        raise ValueError("需要 rowids 或 all=true")
+    if len(ids) > 500:
+        raise ValueError("一次最多重评 500 条")
+    db = sqlite3.connect(DB, timeout=30)
+    db.row_factory = sqlite3.Row
+    try:
+        _ensure_cand_columns(db)
+        requeued = 0
+        if all_failed:
+            cur = db.execute(
+                "update cand set judged=0, score=null, why='', tries=0, err='' where judged=-1")
+            requeued += cur.rowcount
+        for rid in ids:
+            row = db.execute("select judged from cand where rowid=?", (rid,)).fetchone()
+            if not row:
+                continue
+            if int(row[0]) == 1:
+                db.execute("delete from hit where rowid=?", (rid,))
+            db.execute("update cand set judged=0, score=null, why='', tries=0, err='' where rowid=?",
+                       (rid,))
+            requeued += 1
+        db.commit()
+        pending = db.execute("select count(*) from cand where judged=0").fetchone()[0]
+        failed = db.execute("select count(*) from cand where judged=-1").fetchone()[0]
+        return {"ok": True, "requeued": requeued, "pending": int(pending), "failed": int(failed)}
+    finally:
+        db.close()
+
+
+def score_preview(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("请求必须是对象")
+    prompt = str(payload.get("prompt") or "").strip() or None
+    status = str(payload.get("status") or "done")
+    if status not in ("failed", "pending", "done"):
+        status = "done"
+    judged = {"failed": -1, "pending": 0, "done": 1}[status]
+    try:
+        limit = max(1, min(10, int(payload.get("limit") or 5)))
+    except (TypeError, ValueError):
+        limit = 5
+    ids = []
+    for value in payload.get("rowids") or []:
+        try:
+            rid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if rid > 0 and rid not in ids:
+            ids.append(rid)
+    db = ro_db()
+    try:
+        if ids:
+            marks = ",".join("?" for _ in ids[:10])
+            rows = [dict(r) for r in db.execute(
+                f"""select rowid,code,name,who,text,judged,coalesce(score,0) score,
+                           coalesce(why,'') why from cand
+                    where rowid in ({marks}) order by ts desc""", ids[:10]).fetchall()]
+        else:
+            rows = [dict(r) for r in db.execute(
+                """select rowid,code,name,who,text,judged,coalesce(score,0) score,
+                          coalesce(why,'') why from cand
+                   where judged=? order by ts desc limit ?""", (judged, limit)).fetchall()]
+    finally:
+        db.close()
+    if not rows:
+        return {"ok": False, "error": "没有可预览的候选消息"}
+    items = [(r["name"], r["who"], r["text"]) for r in rows]
+    try:
+        results, meta = model.judge(items, timeout=120, prompt=prompt)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    cfg = load_cfg()
+    out = []
+    for r, res in zip(rows, results):
+        mins = int(rules.group_options(cfg, r["code"])["score_min"])
+        missing = bool(res.get("missing"))
+        new_score = None if missing else int(res.get("score") or 0)
+        out.append({
+            "rowid": str(r["rowid"]), "code": r["code"],
+            "name": r["name"] or str(r["code"]), "who": r["who"] or "",
+            "text": (r["text"] or "")[:300],
+            "old_score": r["score"] if r["judged"] else None,
+            "old_why": r["why"] or "",
+            "new_score": new_score, "new_why": res.get("why") or "",
+            "missing": missing, "score_min": mins,
+            "old_hit": bool(r["judged"] == 1 and (r["score"] or 0) >= mins),
+            "new_hit": bool(new_score is not None and new_score >= mins),
+        })
+    return {"ok": True, "items": out, "prompt_used": bool(prompt), "meta": meta}
+
+
+def q_topic(qs):
+    name = (qs.get("name") or [""])[0].strip()
+    cfg = load_cfg()
+    topic = next((t for t in (cfg.get("topics") or [])
+                  if isinstance(t, dict) and t.get("name") == name), None)
+    if not topic:
+        raise ValueError("没有这个专题：" + (name or "(空)"))
+    default_hours = max(1, int(topic.get("days") or 7)) * 24
+    wanted = _int_param(qs, "hours", 0)
+    hours = max(1, min(720, wanted if wanted > 0 else default_hours))
+    kw = report_features.topic_keywords(topic)
+    groups = []
+    for value in topic.get("groups") or []:
+        try:
+            groups.append(int(value))
+        except (TypeError, ValueError):
+            pass
+    try:
+        mins = max(0, min(100, int(topic.get("min_score") or 0)))
+    except (TypeError, ValueError):
+        mins = 0
+    db = ro_db()
+    try:
+        text, _rows = report_features.digest_markdown(
+            db, hours, groups=groups, keywords=kw, min_score=mins, title=f"专题 · {name}")
+        since = time.time() - hours * 3600
+        where, args = ["h.ts >= ?", "h.score >= ?"], [since, mins]
+        if groups:
+            where.append(f"h.code in ({','.join('?' for _ in groups)})")
+            args += groups
+        if kw:
+            kw_parts = []
+            for keyword in kw:
+                kw_parts.append("(h.text LIKE ? OR h.why LIKE ? OR coalesce(h.name,'') LIKE ?)")
+                args += [f"%{keyword}%", f"%{keyword}%", f"%{keyword}%"]
+            where.append("(" + " OR ".join(kw_parts) + ")")
+        rows = as_rows(db.execute(
+            f"""select h.rowid,h.code,h.name,h.ts,h.who,h.text,h.score,h.why,h.sig,p.uin
+                from hit h left join cand c on c.rowid=h.rowid
+                left join person p on p.uid=c.uid
+                left join user_msg_state us on us.rowid=h.rowid
+                where {' and '.join(where)} order by h.score desc, h.ts desc limit 100""", args))
+        user_features.attach_state(db, rows)
+        voice_attach_rows(db, rows)
+        for row in rows:
+            row["voice"] = ({**row["voice"], "id": str(row["voice"]["id"])}
+                            if row.get("voice") else None)
+        return {"topic": topic, "hours": hours, "markdown": text, "count": len(rows), "rows": rows}
+    finally:
+        db.close()
+
+
+def q_ocr(qs=None):
+    qs = qs or {}
+    cfg = load_cfg()
+    db = ro_db()
+    try:
+        info = ocr_search.stats(db)
+        kw = (qs.get("q") or [""])[0].strip()
+        info["items"] = (ocr_search.search(db, kw, days=_int_param(qs, "days", 30), limit=60)
+                         if kw else [])
+        info["url"] = ocr_search.base_url(cfg)
+        if (qs.get("ping") or ["0"])[0] == "1":
+            info["service"] = ocr_search.ping(cfg, timeout=2)
+        return info
+    finally:
+        db.close()
+
+
+def q_setup(qs=None):
+    qs = qs or {}
+    cfg = load_cfg()
+    probe = (qs.get("probe") or ["1"])[0] != "0"
+    db_exists = os.path.exists(DB)
+    db_ok = False
+    if db_exists:
+        try:
+            db = ro_db()
+            try:
+                tables = {r[0] for r in db.execute(
+                    "select name from sqlite_master where type='table'")}
+                need = {"msg", "grp", "person", "cand", "hit"}
+                missing = sorted(need - tables)
+                if missing:
+                    db_detail = "工作库缺少表：" + ", ".join(missing) + "（重新运行导出）"
+                else:
+                    count = db.execute("select count(*) from msg").fetchone()[0]
+                    db_ok = True
+                    db_detail = f"工作库已就绪（明文消息 {count} 条）"
+            finally:
+                db.close()
+        except (sqlite3.Error, RuntimeError) as exc:
+            db_detail = f"工作库读取失败：{exc}"
+    else:
+        db_detail = "还没有工作库 work/qqchat.sqlite，先做首次导出"
+    key_ok = db_key_present()
+    groups = cfg.get("groups") or []
+    base = model.BASE
+    model_name = os.environ.get("LLAMA_MODEL", "local-model")
+    model_ok = False
+    if probe:
+        model_detail = f"连不上 {base}"
+        try:
+            req = urllib.request.Request(
+                base.rstrip("/") + "/models",
+                headers={"Authorization": "Bearer " + (model.api_key() or "")})
+            with _opener().open(req, timeout=2) as resp:
+                data = json.load(resp)
+            ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict)]
+            model_ok = True
+            model_detail = f"已连通 {base}" + (f"（{len(ids)} 个模型）" if ids else "")
+        except Exception as exc:
+            model_detail = f"连不上 {base}：{type(exc).__name__}"
+    else:
+        model_ok = True
+        model_detail = f"{base} / {model_name}（未探测）"
+    cache_root = rules.cache_paths(cfg)["root"]
+    qq = qq_paths.status()
+    qq_dir = qq.get("effective") or ""
+    steps = [
+        {"id": "qq_dir", "title": "定位 QQ 数据目录", "ok": bool(qq_dir),
+         "detail": f"QQ 数据目录：{qq_dir}" if qq_dir
+         else "没找到 QQ 的 nt_qq 目录：设环境变量 QQ_NT_QQ_DIR，或在「设置 → 解密设置」里填 qq_root",
+         "action": "settings:qq"},
+        {"id": "location", "title": "目录定位与缓存位置", "ok": True,
+         "detail": f"工作目录：{WORK}；缓存目录：{cache_root}",
+         "action": "settings:cache"},
+        {"id": "decrypt", "title": "解密 QQ 数据库", "ok": key_ok,
+         "detail": "已取得解密密钥（不显示内容）" if key_ok
+         else "缺少 work/db_key.json：保持 QQ 登录后运行 scan-key / try-key 提取密钥",
+         "action": "settings:decrypt"},
+        {"id": "export", "title": "首次导出明文消息库", "ok": db_ok, "detail": db_detail,
+         "action": "export_help"},
+        {"id": "groups", "title": "选择要监控的群", "ok": bool(groups),
+         "detail": f"已选 {len(groups)} 个群" if groups
+         else "还没勾选群：监控不会产出，去「监控规则」勾选",
+         "action": "view:rules"},
+        {"id": "model", "title": "打分模型", "ok": model_ok, "detail": model_detail,
+         "action": "settings:ai"},
+    ]
+    return {"steps": steps, "ok": all(s["ok"] for s in steps), "db_exists": db_exists,
+            "work": WORK, "key_present": key_ok, "groups": len(groups)}
+
+
+def backup_dir():
+    return os.path.join(WORK, "backups")
+
+
+def q_backups(qs=None):
+    folder = backup_dir()
+    items = []
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder), reverse=True):
+            if not re.fullmatch(r"qq_monitor_backup_\d{8}\.json", name):
+                continue
+            try:
+                st = os.stat(os.path.join(folder, name))
+            except OSError:
+                continue
+            items.append({"name": name, "bytes": st.st_size, "mtime": int(st.st_mtime)})
+    return {"dir": folder, "items": items}
+
+
+def load_backup_payload(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("请求必须是对象")
+    if isinstance(payload.get("data"), dict):
+        return payload["data"]
+    name = str(payload.get("file") or "").strip()
+    if name:
+        if not re.fullmatch(r"qq_monitor_backup_\d{8}\.json", name):
+            raise ValueError("备份文件名不合法")
+        path = os.path.join(backup_dir(), name)
+        if not os.path.isfile(path):
+            raise ValueError("找不到这个本地备份文件")
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    raise ValueError("缺少备份内容：请上传备份 JSON 或选择本地自动备份")
+
+
+def q_restore_preview(payload):
+    if not os.path.exists(DB):
+        return {"ok": False, "error": "还没有工作库，先完成首次导出再恢复备份"}
+    data = load_backup_payload(payload)
+    db = sqlite3.connect(DB, timeout=30)
+    db.row_factory = sqlite3.Row
+    try:
+        info = report_features.preview_restore(db, data)
+        info["ok"] = True
+        return info
+    finally:
+        db.close()
+
+
+def q_restore(payload):
+    if not os.path.exists(DB):
+        return {"ok": False, "error": "还没有工作库，先完成首次导出再恢复备份"}
+    if not isinstance(payload, dict):
+        raise ValueError("请求必须是对象")
+    data = load_backup_payload(payload)
+    mode = str(payload.get("mode") or "overwrite")
+    restore_config = bool(payload.get("restore_config"))
+    db = sqlite3.connect(DB, timeout=30)
+    db.row_factory = sqlite3.Row
+    try:
+        user_features.ensure_schema(db)
+        stats = report_features.restore_state(db, data, mode)
+    finally:
+        db.close()
+    config_done = False
+    config_note = ""
+    if restore_config and isinstance(data.get("config"), dict):
+        allowed = set(rules.DEFAULT) | set(load_cfg())
+        filtered = {k: v for k, v in data["config"].items() if k in allowed}
+        result = save_cfg(filtered)
+        if result.get("ok"):
+            config_done = True
+        else:
+            config_note = result.get("error") or "配置恢复失败"
+    return {"ok": True, "state": stats["state"], "state_skipped": stats["state_skipped"],
+            "voice": stats["voice"], "voice_skipped": stats["voice_skipped"],
+            "config_restored": config_done, "config_note": config_note}
+
+
+def q_digest_run(payload=None):
+    if not os.path.exists(DB):
+        return {"ok": False, "error": "还没有工作库，先完成首次导出"}
+    folder = os.path.join(WORK, "digests")
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        files = report_features.write_daily_digest(conn, load_cfg(), folder)
+    finally:
+        conn.close()
+    return {"ok": True, "dir": folder, "files": [os.path.basename(f) for f in files]}
 
 
 def q_stream(qs):
@@ -520,6 +999,7 @@ def q_status():
             "select count(*) from hit where ts>=?", (time.time() - 86400,)).fetchone()[0]
         st["unread_hits"] = user_features.unread_stats(db)["unread"]
         st["pending"] = db.execute("select count(*) from cand where judged=0").fetchone()[0]
+        st["failed"] = db.execute("select count(*) from cand where judged=-1").fetchone()[0]
         st.setdefault("score_min", load_cfg()["score_min"])
         db.close()
     except (sqlite3.Error, RuntimeError) as exc:
@@ -681,10 +1161,99 @@ def save_cfg(payload):
             merged["auto_fetch_since"] = int(old.get("auto_fetch_since") or 0)
     else:
         merged["auto_fetch_since"] = 0
+    if "score_prompt" in payload:
+        raw = payload["score_prompt"]
+        if not isinstance(raw, str):
+            return {"ok": False, "error": "score_prompt 必须是字符串"}
+        text = raw.strip()
+        if len(text) > 8000:
+            return {"ok": False, "error": "score_prompt 过长（最多 8000 字）"}
+        if text and ("{" not in text or "score" not in text or "why" not in text):
+            return {"ok": False, "error": "打分提示词需要包含 JSON 输出要求（至少出现 {、score、why）"}
+        merged["score_prompt"] = text
+    if "topics" in payload:
+        raw_topics = payload["topics"]
+        if not isinstance(raw_topics, list):
+            return {"ok": False, "error": "topics 必须是列表"}
+        if len(raw_topics) > 20:
+            return {"ok": False, "error": "专题最多 20 个"}
+        clean_topics = []
+        seen_names = set()
+        for item in raw_topics:
+            if not isinstance(item, dict):
+                return {"ok": False, "error": "专题格式不正确"}
+            name = str(item.get("name") or "").strip()
+            if not name or len(name) > 40:
+                return {"ok": False, "error": "专题名称必填且不超过 40 字"}
+            if name in seen_names:
+                return {"ok": False, "error": f"专题名称重复：{name}"}
+            kws = []
+            raw_kw = item.get("keywords")
+            if isinstance(raw_kw, (list, tuple)):
+                parts = [str(x) for x in raw_kw]
+            elif isinstance(raw_kw, str):
+                parts = re.split(r"[,，;；\n]+", raw_kw)
+            elif raw_kw is None:
+                parts = []
+            else:
+                return {"ok": False, "error": f"专题 {name} 的关键词格式不正确"}
+            for part in parts:
+                word = part.strip()
+                if word and word not in kws:
+                    kws.append(word)
+            if len(kws) > 10:
+                return {"ok": False, "error": f"专题 {name} 的关键词最多 10 个"}
+            if any(len(w) > 40 for w in kws):
+                return {"ok": False, "error": f"专题 {name} 的关键词过长（最多 40 字）"}
+            try:
+                groups = sorted({int(x) for x in (item.get("groups") or [])})
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"专题 {name} 的群号必须是数字"}
+            try:
+                min_score = int(item.get("min_score") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"专题 {name} 的最低分必须是整数"}
+            if not 0 <= min_score <= 100:
+                return {"ok": False, "error": f"专题 {name} 的最低分需在 0-100 之间"}
+            try:
+                days = int(item.get("days") or 7)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"专题 {name} 的天数必须是整数"}
+            if not 1 <= days <= 30:
+                return {"ok": False, "error": f"专题 {name} 的天数需在 1-30 之间"}
+            if not kws and not groups and not min_score:
+                return {"ok": False, "error": f"专题 {name} 至少需要关键词、监控群或最低分条件之一"}
+            seen_names.add(name)
+            clean_topics.append({"name": name, "keywords": kws, "groups": groups,
+                                 "min_score": min_score, "days": days})
+        merged["topics"] = clean_topics
+    for key in ("backup_auto", "digest_auto"):
+        if key in payload:
+            merged[key] = bool(payload[key])
+    if "backup_keep" in payload:
+        try:
+            merged["backup_keep"] = max(1, min(60, int(payload["backup_keep"])))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "backup_keep 必须是整数"}
+    if "digest_hour" in payload:
+        try:
+            merged["digest_hour"] = max(0, min(23, int(payload["digest_hour"])))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "digest_hour 必须是整数"}
+    if "ocr_url" in payload:
+        raw = payload["ocr_url"]
+        if not isinstance(raw, str):
+            return {"ok": False, "error": "ocr_url 必须是字符串"}
+        url = raw.strip().rstrip("/")
+        if url and not re.match(r"^https?://[^\s/]+", url):
+            return {"ok": False, "error": "ocr_url 要填 http:// 或 https:// 开头的地址，例如 http://127.0.0.1:1224"}
+        merged["ocr_url"] = url
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if os.path.exists(CFG):
         with open(CFG, "rb") as f:
-            open(f"{CFG}.bak-{stamp}", "wb").write(f.read())
+            data = f.read()
+        with open(f"{CFG}.bak-{stamp}", "wb") as f:
+            f.write(data)
     atomic_json(CFG, merged)
     return {"ok": True, "cfg": merged, "backup": f"config.json.bak-{stamp}"}
 
@@ -1064,7 +1633,8 @@ DEFAULT_PROVIDERS = [
 def load_providers():
     if os.path.exists(AI_PROVIDERS):
         try:
-            data = json.load(open(AI_PROVIDERS, encoding="utf-8"))
+            with open(AI_PROVIDERS, encoding="utf-8") as handle:
+                data = json.load(handle)
             if isinstance(data, dict) and isinstance(data.get("providers"), list) and data["providers"]:
                 return data
         except json.JSONDecodeError:
@@ -1236,16 +1806,23 @@ def provider_models(pid):
     return {"ok": True, "models": [i for i in ids if i][:200]}
 
 
-def score_test(text):
+def score_test(text, prompt=None):
     """打分链路自检：直接跑监控用的那条 judge，确认模型可用与耗时。"""
     import model
     sample = str(text or "这个教程有 12 步，含具体配置片段，实测可用")[:600]
     t0 = time.time()
+    head = str(prompt or "").strip()
+    kwargs = {"timeout": 90}
+    if head:
+        kwargs["prompt"] = head
     try:
-        out, meta = model.judge([("自检群", "某人", sample)], timeout=90)
+        out, meta = model.judge([("自检群", "某人", sample)], **kwargs)
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "base": model.BASE}
-    return {"ok": True, "score": out[0]["score"], "why": out[0]["why"], "secs": round(time.time() - t0, 2),
+    first = out[0]
+    return {"ok": True, "score": first["score"], "why": first["why"],
+            "missing": bool(first.get("missing")),
+            "secs": round(time.time() - t0, 2), "prompt_used": bool(head),
             "base": model.BASE, "model": os.environ.get("LLAMA_MODEL", "local-model"),
             "meta": meta, "sample": sample}
 
@@ -1819,7 +2396,8 @@ class Router:
                "cache": lambda qs: q_cache(), "plugins": lambda qs: load_plugins(), "media": q_media,
                "qq_dir": lambda qs: qq_paths.status(),
                "providers": lambda qs: mask_providers(), "dir": q_dir,
-               "comfy": q_comfy}
+               "comfy": q_comfy, "workbench": q_workbench, "ocr": q_ocr,
+               "topic": q_topic, "setup": q_setup, "backups": q_backups}
         key = url.path.strip("/")
         if key.startswith("api/") and key[4:] in api:
             fn = api[key[4:]]
@@ -1911,13 +2489,29 @@ class Router:
         n = int(self.headers.get("Content-Length") or 0)
         if path == "/api/upload":
             return self._upload(n)
-        if n > 400000:
+        body_limit = 30 * 2**20 if path in ("/api/backup/restore/preview", "/api/backup/restore") else 400000
+        if n > body_limit:
             return self._json({"ok": False, "error": "请求体太大"}, 413)
         raw = self.rfile.read(n) if n else b"{}"
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             return self._json({"ok": False, "error": f"不是合法 JSON：{exc}"}, 400)
+        if path == "/api/msg_state/batch":
+            if not isinstance(payload, dict):
+                return self._json({"ok": False, "error": "请求必须是对象"}, 400)
+            if not os.path.exists(DB):
+                return self._json({"ok": False, "error": "还没有工作库，先完成首次导出"}, 400)
+            db = sqlite3.connect(DB, timeout=30)
+            db.row_factory = sqlite3.Row
+            try:
+                user_features.ensure_schema(db)
+                states = user_features.batch_update_state(db, payload.get("rowids"), payload)
+                return self._json({"ok": True, "updated": len(states), "states": states})
+            except (TypeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            finally:
+                db.close()
         if path == "/api/msg_state":
             if not isinstance(payload, dict) or not payload.get("rowid"):
                 return self._json({"ok": False, "error": "需要 rowid"}, 400)
@@ -2087,7 +2681,68 @@ class Router:
                 return self._json({"ok": False, "error": "语音格式不支持"}, 400)
             return self._json({"ok": True, **voice_asr.import_file(info["path"])})
         if path == "/api/score_test":
-            return self._json(score_test((payload or {}).get("text")))
+            return self._json(score_test((payload or {}).get("text"), (payload or {}).get("prompt")))
+        if path == "/api/score/requeue":
+            try:
+                return self._json(score_requeue(payload))
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        if path == "/api/score/preview":
+            try:
+                return self._json(score_preview(payload))
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        if path == "/api/ocr/scan":
+            if not os.path.exists(DB):
+                return self._json({"ok": False, "error": "还没有工作库，先完成首次导出"}, 400)
+            conn = sqlite3.connect(DB, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                ocr_search.ensure_schema(conn)
+                kwargs = {}
+                if isinstance(payload, dict):
+                    if payload.get("limit") is not None:
+                        try:
+                            kwargs["limit"] = int(payload["limit"])
+                        except (TypeError, ValueError):
+                            pass
+                    if payload.get("days") is not None:
+                        try:
+                            kwargs["days"] = int(payload["days"])
+                        except (TypeError, ValueError):
+                            pass
+                    kwargs["force"] = bool(payload.get("force"))
+                result = ocr_search.scan(conn, load_cfg(), **kwargs)
+                conn.commit()
+                return self._json(result, 200 if result.get("ok") else 502)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+            finally:
+                conn.close()
+        if path == "/api/digest/run":
+            try:
+                result = q_digest_run(payload)
+                return self._json(result, 200 if result.get("ok") else 400)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        if path == "/api/backup/restore/preview":
+            try:
+                result = q_restore_preview(payload)
+                return self._json(result, 200 if result.get("ok") else 400)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        if path == "/api/backup/restore":
+            try:
+                result = q_restore(payload)
+                return self._json(result, 200 if result.get("ok") else 400)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                return self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
         if path == "/api/providers":
             return self._json(save_providers(payload if isinstance(payload, dict) else {}))
         if path == "/api/providers/test":

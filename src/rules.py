@@ -43,6 +43,13 @@ DEFAULT = {
     "auto_fetch_images": False,
     "auto_fetch_interval": 3,
     "auto_fetch_since": 0,
+    "score_prompt": "",
+    "topics": [],
+    "backup_auto": False,
+    "backup_keep": 7,
+    "digest_auto": False,
+    "digest_hour": 9,
+    "ocr_url": "",
 }
 
 

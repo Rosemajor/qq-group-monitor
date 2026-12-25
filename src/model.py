@@ -49,21 +49,31 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class ParseError(ValueError):
+    """模型返回内容无法解析为预期 JSON，调用方应视为失败而不是 0 分。"""
+
+
+def prompt_for(cfg=None):
+    raw = str((cfg or {}).get("score_prompt") or "").strip()
+    return raw or PROMPT_HEAD
+
+
 def models():
     req = urllib.request.Request(BASE + "/models", headers=_auth())
     with _opener().open(req, timeout=20) as resp:
         return [m["id"] for m in json.load(resp)["data"]]
 
 
-def judge(items, timeout=180):
+def judge(items, timeout=180, prompt=None):
     """items: [(群名, 发送者, 文本)] -> [{i,score,why}]，顺序与入参一致。"""
     lines = []
     for n, (grp, who, text) in enumerate(items, 1):
         text = re.sub(r"\s+", " ", text or "")[:600]
         lines.append(f"{n}. [{grp}] {who}: {text}")
+    head = str(prompt or "").strip() or PROMPT_HEAD
     body = {
         "model": os.environ.get("LLAMA_MODEL", "local-model"),
-        "messages": [{"role": "user", "content": PROMPT_HEAD + "\n" + "\n".join(lines)}],
+        "messages": [{"role": "user", "content": head + "\n" + "\n".join(lines)}],
         "temperature": 0.0,
         "max_tokens": 60 * len(items) + 200,
         "chat_template_kwargs": {"enable_thinking": False},
@@ -81,17 +91,28 @@ def judge(items, timeout=180):
 
 
 def _parse(content, n):
-    match = re.search(r"\[.*\]", content, re.S)
+    match = re.search(r"\[.*\]", str(content or ""), re.S)
     if not match:
-        return [{"i": i + 1, "score": 0, "why": "解析失败"} for i in range(n)]
+        raise ParseError("模型返回不是 JSON 数组")
     try:
         arr = json.loads(match.group())
-    except json.JSONDecodeError:
-        return [{"i": i + 1, "score": 0, "why": "解析失败"} for i in range(n)]
+    except json.JSONDecodeError as exc:
+        raise ParseError("模型返回的 JSON 无法解析") from exc
+    if not isinstance(arr, list) or not arr:
+        raise ParseError("模型返回的 JSON 不是非空数组")
     by_i = {}
     for row in arr:
-        if isinstance(row, dict) and str(row.get("i", "")).isdigit():
-            by_i[int(row["i"])] = {"i": int(row["i"]),
-                                   "score": max(0, min(100, int(row.get("score", 0) or 0))),
-                                   "why": str(row.get("why", ""))[:40]}
-    return [by_i.get(i + 1, {"i": i + 1, "score": 0, "why": "漏答"}) for i in range(n)]
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx = int(row.get("i"))
+            score = max(0, min(100, int(row.get("score", 0) or 0)))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= idx <= n:
+            by_i[idx] = {"i": idx, "score": score,
+                         "why": str(row.get("why", ""))[:40]}
+    if not by_i:
+        raise ParseError("模型返回里没有可用的打分条目")
+    return [by_i.get(i + 1, {"i": i + 1, "score": 0, "why": "漏答", "missing": True})
+            for i in range(n)]

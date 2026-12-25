@@ -1,7 +1,11 @@
 /* QQ 消息台前端逻辑：全部消息文本走 textContent，避免群内容注入 HTML。 */
 const S = { view: 'hits', group: 0, days: 7, streamDays: 9999, min: 75, q: '', offset: 0, hitGen: 0, streamGen: 0, cfg: null, status: null, groups: [], groupsAll: [], groupsAllReady: false,
-  hitFilters: { starred: false, unread: false, feedback: '' }, notifyAfter: localStorage.getItem('qqnotifyafter') || '0',
-  notifyReady: localStorage.getItem('qqnotifyafter') !== null };
+  hitFilters: { starred: false, unread: false, feedback: '' }, adv: { who: '', note: '', date_from: '', date_to: '' },
+  hitCursor: null, batch: false, batchSel: new Set(), batchRows: new Map(),
+  notifySeq: localStorage.getItem('qqnotifyseq'),
+  notifyReady: localStorage.getItem('qqnotifyseq') !== null,
+  wbStatus: 'failed', wbOffset: 0, wbSel: new Set(), wbData: null, topicOpen: '', topicHours: 0,
+  mediaOcrQ: '', ocrResult: null };
 /* 桌面壳里页面走 qqmon:// 自定义协议，location.origin 未必带 host，绝对地址统一用这个拼 */
 const APP_ORIGIN = location.protocol === 'qqmon:' ? 'qqmon://' + location.host : location.origin;
 const V = document.getElementById('view');
@@ -153,15 +157,24 @@ async function pollNotifications() {
   const notice = S.cfg && S.cfg.notifications;
   if (!notice) return;
   const groups = (notice.groups || []).join(',');
-  let after;
-  try { after = BigInt(String(S.notifyAfter || 0)).toString(); }
-  catch { after = '0'; S.notifyAfter = '0'; }
   try {
+    if (S.notifySeq === null || S.notifySeq === undefined || S.notifySeq === '') {
+      const base = await jget(`/api/new_hits?baseline=1&min=0&groups=`);
+      const seq = base.length ? String(base[0].seq || 0) : '0';
+      S.notifySeq = seq;
+      localStorage.setItem('qqnotifyseq', seq);
+      S.notifyReady = true;
+      return;
+    }
+    let after = /^\d+$/.test(String(S.notifySeq)) ? String(S.notifySeq) : '0';
     const rows = await jget(`/api/new_hits?after=${encodeURIComponent(after)}&min=${notice.min_score || 0}&groups=${encodeURIComponent(groups)}`);
     if (!rows.length) { S.notifyReady = true; return; }
-    const maxId = rows.reduce((m, r) => BigInt(r.rowid) > BigInt(m) ? String(r.rowid) : m, String(S.notifyAfter));
-    S.notifyAfter = maxId;
-    localStorage.setItem('qqnotifyafter', S.notifyAfter);
+    const maxSeq = rows.reduce((m, r) => {
+      const n = BigInt(String(r.seq ?? 0));
+      return n > BigInt(m) ? String(n) : m;
+    }, after);
+    S.notifySeq = maxSeq;
+    localStorage.setItem('qqnotifyseq', maxSeq);
     if (!S.notifyReady) { S.notifyReady = true; return; }
     if (!notice.enabled || inQuietHours(notice) || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     for (const row of rows.slice().reverse()) {
@@ -276,25 +289,44 @@ function toolbarHits(saved = false) {
   const min = el('input', 'ct-input');
   min.type = 'number'; min.min = 0; min.max = 100; min.value = S.min; min.style.width = '82px';
   const q = el('input', 'ct-input');
-  q.placeholder = '全文搜正文/理由'; q.value = S.q; q.style.width = '170px';
+  q.placeholder = '全文搜正文/理由/图片文字'; q.value = S.q; q.style.width = '190px';
   const go = el('button', 'ct-btn ct-btn-primary', '筛选');
-  go.onclick = () => { S.min = +min.value || 0; S.q = q.value.trim(); S.offset = 0; paint(); };
+  go.onclick = () => { S.min = +min.value || 0; S.q = q.value.trim(); S.hitCursor = null; S.offset = 0; paint(); };
   q.onkeydown = (e) => { if (e.key === 'Enter') go.click(); };
   const starred = el('label', 'ct-switch');
   const starCb = el('input'); starCb.type = 'checkbox'; starCb.checked = saved || S.hitFilters.starred; starCb.disabled = saved;
   starred.append(starCb, el('span'), document.createTextNode(' 只看收藏'));
-  starCb.onchange = () => { S.hitFilters.starred = starCb.checked; S.offset = 0; paint(); };
+  starCb.onchange = () => { S.hitFilters.starred = starCb.checked; S.hitCursor = null; S.offset = 0; paint(); };
   const unread = el('label', 'ct-switch');
   const unreadCb = el('input'); unreadCb.type = 'checkbox'; unreadCb.checked = S.hitFilters.unread;
   unread.append(unreadCb, el('span'), document.createTextNode(' 未读'));
-  unreadCb.onchange = () => { S.hitFilters.unread = unreadCb.checked; S.offset = 0; paint(); };
+  unreadCb.onchange = () => { S.hitFilters.unread = unreadCb.checked; S.hitCursor = null; S.offset = 0; paint(); };
   const feedback = el('select', 'ct-select');
   feedback.style.width = '100px';
   feedback.append(opt('', '全部反馈'), opt('1', '有用'), opt('-1', '误报'));
   feedback.value = S.hitFilters.feedback;
-  feedback.onchange = () => { S.hitFilters.feedback = feedback.value; S.offset = 0; paint(); };
+  feedback.onchange = () => { S.hitFilters.feedback = feedback.value; S.hitCursor = null; S.offset = 0; paint(); };
+  const advActive = !!(S.adv.who || S.adv.note || S.adv.date_from || S.adv.date_to);
+  const advBtn = el('button', 'ct-btn' + (advActive ? ' ct-btn-primary' : ''), advActive ? '高级筛选 ●' : '高级筛选');
+  advBtn.onclick = openAdvDialog;
+  const batchBtn = el('button', 'ct-btn' + (S.batch ? ' ct-btn-primary' : ''), S.batch ? '退出批量' : '批量整理');
+  batchBtn.onclick = () => {
+    S.batch = !S.batch;
+    S.batchSel = new Set();
+    S.hitCursor = null;
+    paint();
+  };
   TB.append(label('群', sel), label('时间', days), label('最低分', min), label('关键词', q), go,
-    starred, unread, label('反馈', feedback));
+    starred, unread, label('反馈', feedback), advBtn);
+  if (advActive) {
+    const clearAdv = el('button', 'ct-btn', '清除高级');
+    clearAdv.onclick = () => {
+      S.adv = { who: '', note: '', date_from: '', date_to: '' };
+      S.hitCursor = null; S.offset = 0; paint();
+    };
+    TB.append(clearAdv);
+  }
+  if (!saved) TB.append(batchBtn);
 }
 function toolbarStream() {
   TB.innerHTML = '';
@@ -543,6 +575,20 @@ function bubble(row, isHit, hideGroup) {
   wrap.dataset.unread = isHit && !row.is_read ? '1' : '0';
   wrap.dataset.manualUnread = row.manual_unread ? '1' : '0';
   wrap._row = row;
+  if (S.batch && isHit) {
+    wrap.classList.add('batch-on');
+    const check = el('label', 'msg-check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = S.batchSel.has(String(row.rowid));
+    cb.onchange = () => {
+      const id = String(row.rowid);
+      if (cb.checked) S.batchSel.add(id); else S.batchSel.delete(id);
+      updateBatchBar();
+    };
+    check.append(cb);
+    wrap.append(check);
+  }
   wrap.append(el('div', 'avatar', (row.who || '?').slice(0, 1)));
   const body = el('div', 'msg-body');
   const head = el('div', 'msg-head');
@@ -722,43 +768,152 @@ function bindAutoLoad(button, loader) {
   }
 }
 
+function hitDayLabel(ts) {
+  return fmtTime(ts, true).split(' ')[0] + ' ' + new Date(ts * 1000).toLocaleDateString('zh-CN', { weekday: 'long' });
+}
+
+function renderBatchBar() {
+  const bar = el('div', 'batch-bar');
+  const count = el('span', 'batch-count', '已选 0 条');
+  count.id = 'batchCount';
+  const btn = (text, fn, cls) => {
+    const b = el('button', 'ct-btn' + (cls ? ' ' + cls : ''), text);
+    b.type = 'button';
+    b.onclick = fn;
+    return b;
+  };
+  const all = btn('全选已加载', () => batchSelectAll(true));
+  const none = btn('清空', () => batchSelectAll(false));
+  const star = btn('收藏', () => batchApply({ starred: 1 }));
+  const unstar = btn('取消收藏', () => batchApply({ starred: 0 }));
+  const read = btn('标为已读', () => batchApply({ is_read: 1 }));
+  const unread = btn('标为未读', () => batchApply({ is_read: 0 }));
+  const useful = btn('有用', () => batchApply({ feedback: 1 }));
+  const noise = btn('误报', () => batchApply({ feedback: -1 }));
+  const tagAdd = btn('加标签', () => batchTags(true));
+  const tagDel = btn('移标签', () => batchTags(false));
+  const exp = btn('导出选中', batchExport, 'ct-btn-primary');
+  const exit = btn('退出批量', () => {
+    S.batch = false; S.batchSel.clear(); S.hitCursor = null; paint();
+  });
+  bar.append(count, all, none, el('span', 'batch-sep'), star, unstar, read, unread, el('span', 'batch-sep'),
+    useful, noise, tagAdd, tagDel, exp, el('span', 'batch-sep'), exit);
+  return bar;
+}
+
+function updateBatchBar() {
+  const count = document.getElementById('batchCount');
+  if (count) count.textContent = `已选 ${S.batchSel.size} 条`;
+}
+
+function batchSelectAll(checked) {
+  for (const id of S.batchRows.keys()) {
+    if (checked) S.batchSel.add(id); else S.batchSel.delete(id);
+  }
+  for (const cb of V.querySelectorAll('.msg-check input')) cb.checked = checked;
+  updateBatchBar();
+}
+
+async function batchApply(patch) {
+  const ids = [...S.batchSel];
+  if (!ids.length) { showToast('先勾选要处理的消息'); return; }
+  try {
+    const r = await jpost('/api/msg_state/batch', { rowids: ids, ...patch });
+    for (const st of r.states || []) {
+      const row = S.batchRows.get(String(st.rowid));
+      if (row) { Object.assign(row, st); syncMsgNode(row); }
+    }
+    refreshUserStats().catch(() => {});
+    paint();
+    showToast(`已更新 ${r.updated || 0} 条`);
+  } catch (e) {
+    showToast('批量操作失败：' + (e.message || e));
+  }
+}
+
+async function batchTags(add) {
+  const ids = [...S.batchSel];
+  if (!ids.length) { showToast('先勾选要处理的消息'); return; }
+  const raw = prompt(add ? '要给选中消息添加的标签（多个用逗号分隔）' : '要从选中消息移除的标签（多个用逗号分隔）', '');
+  if (raw === null) return;
+  const tags = raw.split(/[,，;；\n]+/).map(x => x.trim()).filter(Boolean).slice(0, 20);
+  if (!tags.length) { showToast('没有输入标签'); return; }
+  await batchApply(add ? { tags_add: tags } : { tags_remove: tags });
+}
+
+function batchExport() {
+  const ids = [...S.batchSel];
+  if (!ids.length) { showToast('先勾选要导出的消息'); return; }
+  const a = el('a');
+  a.href = '/api/export?fmt=csv&rowids=' + encodeURIComponent(ids.join(','));
+  a.download = 'QQ精品消息-选中.csv';
+  document.body.append(a); a.click(); a.remove();
+}
+
 async function viewHitList(saved = false, append = false) {
+  if (saved && S.batch) { S.batch = false; S.batchSel.clear(); }
   if (append !== true) {
     S.hitGen++;
     autoReadObserver?.disconnect();
     pendingAutoRead.clear();
     clearTimeout(autoReadTimer);
+    S.hitCursor = null;
+    S.batchRows.clear();
     toolbarHits(saved);
     V.innerHTML = '';
+    if (S.batch) V.append(renderBatchBar());
   }
   const generation = S.hitGen;
   const expectedView = saved ? 'saved' : 'hits';
   const params = new URLSearchParams({
     group: String(S.group), days: String(S.days), min: String(S.min),
-    q: S.q, offset: String(S.offset),
+    q: S.q, offset: '0',
     starred: saved || S.hitFilters.starred ? '1' : '0',
     unread: S.hitFilters.unread ? '1' : '0', feedback: S.hitFilters.feedback,
+    who: S.adv.who, note: S.adv.note, date_from: S.adv.date_from, date_to: S.adv.date_to,
   });
+  if (append === true && S.hitCursor) {
+    params.set('before_ts', String(S.hitCursor.ts));
+    params.set('before_rowid', String(S.hitCursor.rowid));
+  }
   const rows = await jget('/api/hits?' + params.toString());
   if (S.view !== expectedView || S.hitGen !== generation) return;
   if (!rows.length) {
     if (append) V.append(el('div', 'ct-hint', '没有更多了。'));
     else V.append(el('div', 'ct-empty', saved ? '还没有收藏。点精品消息里的「☆ 收藏」即可出现在这里。' : '这个条件下没有命中。放宽最低分、换群，或等下一轮打分。'));
+    updateBatchBar();
     return;
   }
   let last = null;
+  if (append) {
+    const seps = V.querySelectorAll('.day-sep');
+    if (seps.length) last = seps[seps.length - 1]._dayKey || seps[seps.length - 1].textContent;
+  }
   const items = document.createDocumentFragment();
   for (const r of rows) {
-    if (dayKey(r.ts) !== last) { items.append(el('div', 'day-sep', fmtTime(r.ts, true).split(' ')[0] + ' ' + new Date(r.ts * 1000).toLocaleDateString('zh-CN', { weekday: 'long' }))); last = dayKey(r.ts); }
+    S.batchRows.set(String(r.rowid), r);
+    const label = hitDayLabel(r.ts);
+    if (label !== last) {
+      const sep = el('div', 'day-sep', label);
+      sep._dayKey = label;
+      items.append(sep);
+      last = label;
+    }
     items.append(bubble(r, true));
+  }
+  if (append !== true) {
+    for (const id of [...S.batchSel]) if (!S.batchRows.has(id)) S.batchSel.delete(id);
   }
   V.append(items);
   observeHitReads();
+  const tail = rows[rows.length - 1];
+  S.hitCursor = { ts: tail.ts, rowid: String(tail.rowid) };
+  S.offset += rows.length;
+  updateBatchBar();
   if (rows.length < 50) {
     V.append(el('div', 'ct-hint', '没有更多了。'));
     return;
   }
-  S.offset += rows.length;
   for (const old of V.querySelectorAll('.more')) old.remove();
   const more = el('button', 'ct-btn', '继续往下加载');
   const box = el('div', 'more');
@@ -1107,6 +1262,7 @@ async function viewReports() {
   const hours = el('select', 'ct-select');
   for (const [v, t] of [[24, '近24小时'], [168, '近7天']]) hours.append(opt(v, t));
   const gen = el('button', 'ct-btn ct-btn-primary', '生成摘要');
+  const daily = el('button', 'ct-btn', '生成今日日报文件');
   const pre = el('pre', 'ct-code report-preview', '选择时间范围后生成。摘要按群汇总，并挑出分数最高的 10 条。');
   gen.onclick = async () => {
     gen.disabled = true; pre.textContent = '正在汇总…';
@@ -1117,7 +1273,21 @@ async function viewReports() {
     } catch (e) { pre.textContent = '生成失败：' + e.message; }
     finally { gen.disabled = false; }
   };
-  const row = el('div'); row.style.cssText = 'display:flex;gap:8px;margin-bottom:10px'; row.append(hours, gen);
+  daily.onclick = async () => {
+    daily.disabled = true;
+    try {
+      const r = await jpost('/api/digest/run', {});
+      const box = el('div');
+      box.append(el('div', null, '已生成到：' + r.dir));
+      const ul = el('ul');
+      ul.style.cssText = 'margin:8px 0 0;padding-left:18px';
+      for (const f of r.files || []) ul.append(el('li', null, f));
+      box.append(ul);
+      dialogNode('今日日报已生成', [box]);
+    } catch (e) { dialogNode('生成失败', [el('div', 'err', e.message || String(e))]); }
+    finally { daily.disabled = false; }
+  };
+  const row = el('div'); row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px'; row.append(hours, gen, daily);
   c1.append(row, pre);
   const c2 = card('相似消息 / 转发聚类');
   const simBtn = el('button', 'ct-btn ct-btn-primary', '扫描近期精品');
@@ -1159,8 +1329,138 @@ async function viewReports() {
     finally { diagBtn.disabled = false; }
   };
   c3.append(diagBtn, diag);
-  grid.append(c1, c2, c3);
+  const c4 = card('备份与恢复');
+  c4.style.gridColumn = '1 / -1';
+  const bkTop = el('div', 'backup-top');
+  const pickBtn = el('button', 'ct-btn ct-btn-primary', '从备份文件恢复…');
+  const fileInput = el('input');
+  fileInput.type = 'file'; fileInput.accept = '.json,application/json'; fileInput.hidden = true;
+  pickBtn.onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    const f = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!f) return;
+    if (f.size > 28 * 1024 * 1024) { dialogNode('备份文件太大', [el('div', 'err', '备份文件超过 28MB，无法通过面板上传恢复。')]); return; }
+    try {
+      const text = await new Promise((res, rej) => {
+        const fr = new FileReader();
+        fr.onload = () => res(String(fr.result || ''));
+        fr.onerror = () => rej(fr.error || new Error('读取文件失败'));
+        fr.readAsText(f, 'utf-8');
+      });
+      const data = JSON.parse(text);
+      await openRestorePreview({ data }, f.name);
+    } catch (e) {
+      dialogNode('无法读取备份', [el('div', 'err', '备份文件不是合法 JSON：' + (e.message || e))]);
+    }
+  };
+  const refreshBk = el('button', 'ct-btn', '刷新列表');
+  refreshBk.onclick = () => loadBackups();
+  bkTop.append(pickBtn, refreshBk, fileInput,
+    el('span', 'ct-hint', '备份只含收藏/反馈/备注/语音转写/配置，不含聊天原文和 API Key'));
+  const bkList = el('div', 'backup-list');
+  const loadBackups = async () => {
+    bkList.innerHTML = '';
+    bkList.append(el('div', 'ct-hint', '正在读取本地备份…'));
+    try {
+      const r = await jget('/api/backups');
+      bkList.innerHTML = '';
+      bkList.append(el('div', 'ct-hint', '本地自动备份目录：' + r.dir + '（在「设置 → 监控与打分」可开关每日自动备份）'));
+      if (!(r.items || []).length) {
+        bkList.append(el('div', 'ct-hint', '还没有本地自动备份。先点上方「备份整理数据」下载一份，或在设置里开启每日自动备份。'));
+        return;
+      }
+      for (const it of r.items) {
+        const line = el('div', 'backup-line');
+        line.append(el('b', null, it.name),
+          el('span', 'ct-hint', `${humanBytes(it.bytes)} · ${fmtTime(it.mtime, true)}`));
+        const view = el('button', 'ct-btn', '预览恢复');
+        view.onclick = () => openRestorePreview({ file: it.name }, it.name);
+        line.append(view);
+        bkList.append(line);
+      }
+    } catch (e) {
+      bkList.innerHTML = '';
+      bkList.append(el('div', 'err', '读取备份列表失败：' + (e.message || e)));
+    }
+  };
+  c4.append(bkTop, bkList);
+  loadBackups();
+  grid.append(c1, c2, c3, c4);
   V.append(grid);
+}
+
+async function openRestorePreview(payload, sourceLabel) {
+  let info;
+  try {
+    info = await jpost('/api/backup/restore/preview', payload, SLOW_REQ_TIMEOUT);
+  } catch (e) {
+    dialogNode('无法预览恢复', [el('div', 'err', e.message || String(e))]);
+    return;
+  }
+  const wrap = el('div', 'restore-form');
+  const st = info.state || {};
+  const vo = info.voice || {};
+  wrap.append(el('div', 'ct-hint',
+    `来源：${sourceLabel || payload.file || '上传的备份文件'} · 备份版本 ${info.version || '旧版'} · 导出时间 ${info.exported ? fmtTime(info.exported, true) : '未知'}`));
+  wrap.append(el('div', 'restore-line',
+    `整理状态：共 ${st.total || 0} 条（新增 ${st.new || 0}，有变化 ${st.changed || 0}，相同 ${st.same || 0}）`));
+  wrap.append(el('div', 'restore-line',
+    `语音转写：共 ${vo.total || 0} 条（新增 ${vo.new || 0}，有变化 ${vo.changed || 0}，相同 ${vo.same || 0}）`));
+  if (info.orphan) wrap.append(el('div', 'ct-hint', `注意：其中 ${info.orphan} 条整理状态对应不到当前工作库里的消息，恢复时会跳过。`));
+  let mode = 'overwrite';
+  const modes = el('div', 'restore-modes');
+  for (const [v, text] of [['overwrite', '覆盖已有记录（以备份为准）'], ['missing', '只补缺失（不覆盖当前整理）']]) {
+    const lab = el('label', 'ct-radio');
+    const rb = el('input');
+    rb.type = 'radio'; rb.name = 'restoremode'; rb.value = v; rb.checked = v === mode;
+    rb.onchange = () => { if (rb.checked) mode = v; };
+    lab.append(rb, el('span', null, text));
+    modes.append(lab);
+  }
+  wrap.append(el('div', 'ct-label', '冲突处理'), modes);
+  const hasCfg = !!(info.config && info.config.present);
+  let restoreConfig = false;
+  if (hasCfg) {
+    const cfgLab = el('label', 'ct-checkbox');
+    const cfgCb = el('input'); cfgCb.type = 'checkbox';
+    cfgCb.onchange = () => { restoreConfig = cfgCb.checked; };
+    cfgLab.append(cfgCb, el('span', null, `同时恢复配置（${info.config.keys} 项：阈值/词表/专题等，不含密钥）`));
+    wrap.append(cfgLab);
+  }
+  const acts = el('div', 'adv-actions');
+  const ok = el('button', 'ct-btn ct-btn-primary', '确认恢复');
+  ok.onclick = async () => {
+    ok.disabled = true; ok.textContent = '正在恢复…';
+    try {
+      const body = Object.assign({}, payload, { mode, restore_config: restoreConfig && hasCfg });
+      const r = await jpost('/api/backup/restore', body, SLOW_REQ_TIMEOUT);
+      const box = el('div', 'restore-form');
+      box.append(el('div', 'restore-line', `整理状态：写入 ${r.state || 0} 条，跳过 ${r.state_skipped || 0} 条`));
+      box.append(el('div', 'restore-line', `语音转写：写入 ${r.voice || 0} 条，跳过 ${r.voice_skipped || 0} 条`));
+      if (restoreConfig && hasCfg) {
+        box.append(el('div', r.config_restored ? 'restore-line' : 'err',
+          r.config_restored ? '配置已恢复，监控下一轮自动生效。' : ('配置未恢复：' + (r.config_note || '未知原因'))));
+      }
+      const done = el('button', 'ct-btn', '关闭');
+      done.onclick = () => document.getElementById('dialog').close();
+      box.append(done);
+      dialogNode('恢复完成', [box]);
+      try {
+        S.cfg = await jget('/api/config');
+        S.min = S.cfg.score_min;
+        setCfg = null;
+      } catch (_) {}
+      refreshUserStats().catch(() => {});
+      if (S.view === 'hits' || S.view === 'saved' || S.view === 'stream') paint();
+    } catch (e) {
+      ok.disabled = false; ok.textContent = '确认恢复';
+      dialogNode('恢复失败', [el('div', 'err', e.message || String(e))]);
+    }
+  };
+  acts.append(ok);
+  wrap.append(acts);
+  dialogNode('恢复预览', [wrap]);
 }
 
 let statusReloadTimer = 0;
@@ -2817,15 +3117,33 @@ async function viewApi() {
 }
 
 /* ===== 图片墙 ===== */
+function highlightOcr(text, kw) {
+  const box = el('div', 'ocr-text');
+  const s = String(text || '').slice(0, 600);
+  if (!kw) { box.textContent = s; return box; }
+  const low = s.toLowerCase();
+  const k = kw.toLowerCase();
+  let pos = 0;
+  while (pos < s.length) {
+    const idx = low.indexOf(k, pos);
+    if (idx < 0) { box.append(document.createTextNode(s.slice(pos))); break; }
+    if (idx > pos) box.append(document.createTextNode(s.slice(pos, idx)));
+    box.append(el('mark', null, s.slice(idx, idx + kw.length)));
+    pos = idx + kw.length;
+  }
+  return box;
+}
+
 async function viewMedia() {
   TB.innerHTML = '';
   V.innerHTML = '';
+  const daysVal = S.mediaDays || 30;
   const bar = el('div', null);
-  bar.style.cssText = 'display:flex;gap:10px;align-items:center;margin-bottom:10px';
+  bar.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px';
   const days = el('select', 'ct-select');
   days.style.width = '120px';
   for (const [v, t] of [[7, '近7天'], [30, '近30天'], [90, '近90天'], [9999, '全部']]) days.append(opt(v, t));
-  days.value = S.mediaDays || 30;
+  days.value = daysVal;
   days.onchange = () => { S.mediaDays = +days.value; viewMedia(); };
   const scan = el('button', 'ct-btn', '怎么生成索引');
   scan.onclick = () => dialog('图片索引怎么生成',
@@ -2834,7 +3152,118 @@ async function viewMedia() {
     + '重复图片（转发/跨月重存）只占一份空间。缓存目录可在「设置 → 缓存位置」修改。消息图片关联由 <code>src\\msg_media.py backfill</code> 建立。');
   bar.append(label('时间', days), scan);
   V.append(bar);
-  const f = await jget('/api/media?days=' + (S.mediaDays || 30) + '&limit=120');
+
+  const ocrBar = el('div', 'ocr-bar');
+  const ocrInput = el('input', 'ct-input');
+  ocrInput.value = S.mediaOcrQ || '';
+  ocrInput.placeholder = '搜图里识别出的文字（如：报价、配置、报名）';
+  ocrInput.style.width = '280px';
+  const ocrSearch = el('button', 'ct-btn ct-btn-primary', '搜图片文字');
+  const ocrScan = el('button', 'ct-btn', '识别新图文字');
+  const ocrRetry = el('button', 'ct-btn', '重试失败');
+  ocrRetry.hidden = true;
+  ocrBar.append(ocrInput, ocrSearch, ocrScan, ocrRetry);
+  V.append(ocrBar);
+  const ocrInfo = el('div', 'ocr-info');
+  const ocrHits = el('div', 'ocr-results');
+  V.append(ocrInfo, ocrHits);
+
+  const renderOcrInfo = (info) => {
+    ocrInfo.innerHTML = '';
+    const st = info || {};
+    const line = el('div', 'ocr-stats');
+    line.append(el('b', null, '图片文字识别'),
+      el('span', null, `已识别 ${st.done ?? 0} / ${st.total ?? 0}（有文字 ${st.with_text ?? 0}，失败 ${st.failed ?? 0}，待识别 ${st.pending ?? 0}）`),
+      el('span', 'ct-hint', 'OCR 服务：' + (st.url || 'http://127.0.0.1:1224') + '（默认本机 Umi-OCR，不联网）'));
+    ocrInfo.append(line);
+    ocrRetry.hidden = !(st.failed > 0);
+    ocrHits.innerHTML = '';
+    if (!S.mediaOcrQ) return;
+    const items = st.items || [];
+    ocrHits.append(el('div', 'ct-hint', `「${S.mediaOcrQ}」命中 ${items.length} 张图片（最多显示 60 张）`));
+    if (!items.length) {
+      ocrHits.append(el('div', 'ct-empty', (st.done ? '没有匹配的图片文字。' : '还没有识别过图片文字。')
+        + '可以先点「识别新图文字」把已缓存图片识别一遍，默认只在本机 Umi-OCR 运行。'));
+      return;
+    }
+    const grid = el('div', 'ocr-grid');
+    for (const it of items) {
+      const card = el('div', 'ocr-card');
+      const img = el('img');
+      img.loading = 'lazy'; img.decoding = 'async';
+      img.src = '/api/media/' + it.hash + '?thumb=1';
+      img.title = '点击放大';
+      img.onclick = () => previewImage(it.hash, '', `图片文字命中 · ${it.name || ''} ${it.who || ''}`.trim());
+      const body = el('div', 'ocr-card-body');
+      const meta = el('div', 'ocr-meta');
+      meta.append(el('b', null, it.name || `群 ${it.code || ''}`), el('span', null, it.who || '(未知)'),
+        el('span', null, fmtTime(it.ts || it.mtime || 0, true)));
+      body.append(meta, highlightOcr(it.text || '', S.mediaOcrQ));
+      card.append(img, body);
+      grid.append(card);
+    }
+    ocrHits.append(grid);
+  };
+
+  const refreshOcr = async () => {
+    try {
+      const q = S.mediaOcrQ ? '&q=' + encodeURIComponent(S.mediaOcrQ) : '';
+      const info = await jget('/api/ocr?days=' + daysVal + q);
+      if (S.view !== 'media') return;
+      S.ocrResult = info;
+      renderOcrInfo(info);
+    } catch (e) {
+      if (S.view !== 'media') return;
+      ocrInfo.textContent = 'OCR 状态读取失败：' + (e.message || e);
+    }
+  };
+  ocrSearch.onclick = () => { S.mediaOcrQ = ocrInput.value.trim(); viewMedia(); };
+  ocrInput.onkeydown = (e) => { if (e.key === 'Enter') { S.mediaOcrQ = ocrInput.value.trim(); viewMedia(); } };
+  ocrScan.onclick = async () => {
+    ocrScan.disabled = true; ocrRetry.disabled = true; ocrSearch.disabled = true;
+    let total = 0, textCount = 0, failed = 0;
+    try {
+      for (let guard = 0; guard < 100; guard++) {
+        if (S.view !== 'media') return;
+        ocrScan.textContent = `识别中… 已处理 ${total}`;
+        const r = await jpost('/api/ocr/scan', {
+          limit: 10, days: daysVal === 9999 ? 0 : daysVal,
+        }, 120000);
+        total += r.processed || 0; textCount += r.with_text || 0; failed += r.failed || 0;
+        ocrScan.textContent = `识别中… 已处理 ${total}，剩 ${r.remaining ?? 0}`;
+        if (!r.remaining || !r.processed) {
+          if (r.errors && r.errors.length) showToast('部分图片识别失败：' + r.errors[0]);
+          break;
+        }
+      }
+      showToast(`文字识别完成：处理 ${total} 张，有文字 ${textCount} 张，失败 ${failed} 张`);
+    } catch (e) {
+      dialogNode('文字识别失败', [el('div', 'err', e.message || String(e))]);
+    } finally {
+      ocrScan.disabled = false; ocrRetry.disabled = false; ocrSearch.disabled = false;
+      ocrScan.textContent = '识别新图文字';
+    }
+    if (S.view === 'media') viewMedia();
+  };
+  ocrRetry.onclick = async () => {
+    ocrScan.disabled = true; ocrRetry.disabled = true; ocrSearch.disabled = true;
+    try {
+      const r = await jpost('/api/ocr/scan', {
+        limit: 30, force: true, days: daysVal === 9999 ? 0 : daysVal,
+      }, 120000);
+      dialogNode('重试失败图片', [el('div', null,
+        `本轮处理 ${r.processed || 0} 张：有文字 ${r.with_text || 0}，无文字 ${r.empty || 0}，仍失败 ${r.failed || 0}，剩余待识别 ${r.remaining ?? 0}。`
+        + ((r.errors && r.errors.length) ? '\n' + r.errors.join('\n') : ''))]);
+    } catch (e) {
+      dialogNode('重试失败', [el('div', 'err', e.message || String(e))]);
+    } finally {
+      ocrScan.disabled = false; ocrRetry.disabled = false; ocrSearch.disabled = false;
+    }
+    if (S.view === 'media') viewMedia();
+  };
+
+  await refreshOcr();
+  const f = await jget('/api/media?days=' + daysVal + '&limit=120');
   if (S.view !== 'media') return;
   V.append(el('div', 'ct-hint',
     `唯一 ${f.unique} 张 / 原始文件 ${f.files} 份 / 合计 ${humanBytes(f.bytes)}；`
@@ -2880,6 +3309,473 @@ async function viewMedia() {
   };
   drawMore();
   V.append(grid, moreBox);
+}
+
+/* ===== 打分工作台 ===== */
+function downloadText(name, text, mime) {
+  const blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = el('a');
+  a.href = url; a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+async function wbRequeue(payload) {
+  const r = await jpost('/api/score/requeue', payload);
+  S.wbSel.clear();
+  showToast(`已重排 ${r.requeued} 条，待后台重新打分`);
+  await viewWorkbench();
+}
+
+async function viewWorkbench() {
+  TB.innerHTML = '';
+  const refresh = el('button', 'ct-btn', '刷新');
+  refresh.onclick = () => viewWorkbench();
+  const retryAll = el('button', 'ct-btn', '重试全部失败');
+  retryAll.onclick = async () => {
+    if (!confirm('把全部判分失败的候选重置为待打分？后台监控进程会在后续轮次重新调用模型。')) return;
+    retryAll.disabled = true;
+    try { await wbRequeue({ all: true }); }
+    catch (e) { retryAll.disabled = false; dialogNode('重试失败', [el('div', 'err', e.message || String(e))]); }
+  };
+  TB.append(refresh, retryAll, el('span', 'ct-hint', '重评只重置候选状态，由后台监控进程在后续轮次重新调用模型；提示词改动同样在下一轮生效'));
+  let data;
+  try {
+    data = await jget(`/api/workbench?status=${encodeURIComponent(S.wbStatus)}&limit=50&offset=${S.wbOffset || 0}`);
+  } catch (e) {
+    V.innerHTML = '';
+    V.append(el('div', 'ct-empty err', '加载失败：' + (e.message || e)));
+    return;
+  }
+  if (S.view !== 'workbench') return;
+  S.wbData = data;
+  V.innerHTML = '';
+  const counts = data.counts || {};
+  const tabs = el('div', 'wb-tabs');
+  for (const [k, title] of [['failed', '判分失败'], ['pending', '待打分'], ['done', '已完成']]) {
+    const b = el('button', 'wb-tab' + (S.wbStatus === k ? ' active' : ''), `${title} ${counts[k] ?? 0}`);
+    b.type = 'button';
+    b.onclick = () => { if (S.wbStatus !== k) { S.wbStatus = k; S.wbOffset = 0; S.wbSel.clear(); viewWorkbench(); } };
+    tabs.append(b);
+  }
+  tabs.append(el('span', 'ct-hint', `精品总数 ${counts.hits ?? 0} · 打分模型 ${data.model?.name || '—'} @ ${data.model?.base || '—'}`));
+  V.append(tabs);
+
+  const pCard = card('判定提示词');
+  pCard.append(el('div', 'ct-hint', '留空使用内置默认提示词；自定义提示词必须包含 {、score、why 三个占位符。保存后监控下一轮生效。'));
+  const ta = el('textarea', 'ct-textarea wb-prompt');
+  ta.rows = 8;
+  ta.value = data.prompt || '';
+  ta.placeholder = '留空使用内置默认判定提示词。\n默认提示词开头：\n' + String(data.default_prompt || '').slice(0, 260);
+  const pActs = el('div', 'wb-actions');
+  const saveP = el('button', 'ct-btn ct-btn-primary', '保存提示词');
+  saveP.onclick = async () => {
+    saveP.disabled = true;
+    try {
+      const r = await jpost('/api/config', { score_prompt: ta.value.trim() });
+      S.cfg = r.cfg;
+      data.prompt = r.cfg.score_prompt || '';
+      showToast(ta.value.trim() ? '自定义判定提示词已保存' : '已恢复使用内置默认提示词');
+    } catch (e) {
+      dialogNode('保存失败', [el('div', 'err', e.message || String(e))]);
+    } finally { saveP.disabled = false; }
+  };
+  const resetP = el('button', 'ct-btn', '填入默认');
+  resetP.onclick = () => { ta.value = data.default_prompt || ''; showToast('已填入默认提示词，点保存提示词生效'); };
+  const clearP = el('button', 'ct-btn', '清空');
+  clearP.onclick = () => { ta.value = ''; };
+  const prevBtn = el('button', 'ct-btn', '预览调整效果');
+  const out = el('div', 'wb-preview');
+  prevBtn.onclick = async () => {
+    prevBtn.disabled = true; prevBtn.textContent = '模型判定中…';
+    out.innerHTML = '';
+    out.append(el('div', 'ct-hint', '正在调用模型预览当前列表前几条（可能要几十秒）…'));
+    try {
+      const r = await jpost('/api/score/preview', { prompt: ta.value.trim(), status: S.wbStatus, limit: 5 }, 150000);
+      out.innerHTML = '';
+      out.append(el('div', 'ct-hint', `预览 ${r.items.length} 条 · 提示词：${r.prompt_used ? '自定义' : '内置默认'}`));
+      for (const it of r.items) {
+        const row = el('div', 'wb-preview-row');
+        const head = el('div', 'wb-preview-head');
+        head.append(el('b', null, `${it.name} · ${it.who || '未知'} · ${it.old_score == null ? '旧：未打分' : '旧：' + it.old_score + ' 分'} → ${it.missing ? '新：漏答' : '新：' + it.new_score + ' 分'}`));
+        const badge = el('span', 'wb-badge ' + (it.new_hit ? 'hit' : 'miss'),
+          it.new_hit ? '会进精品' : (it.old_hit ? '将掉出精品' : '不进精品'));
+        head.append(badge);
+        row.append(head);
+        row.append(el('div', 'wb-preview-text', (it.text || '').slice(0, 160)));
+        row.append(el('div', 'ct-hint', `旧理由：${it.old_why || '—'}`));
+        row.append(el('div', 'ct-hint', `新理由：${it.missing ? '模型漏答了这条消息' : (it.new_why || '—')}`));
+        out.append(row);
+      }
+    } catch (e) {
+      out.innerHTML = '';
+      out.append(el('div', 'err', '预览失败：' + (e.message || e)));
+    } finally { prevBtn.disabled = false; prevBtn.textContent = '预览调整效果'; }
+  };
+  pActs.append(saveP, resetP, clearP, prevBtn);
+  pCard.append(ta, pActs, out);
+  V.append(pCard);
+
+  const labelMap = { failed: '判分失败', pending: '待打分', done: '已完成' };
+  const rCard = card(`候选列表 · ${labelMap[S.wbStatus] || S.wbStatus}`);
+  const rows = data.rows || [];
+  const selCount = el('span', 'ct-hint', `已选 ${S.wbSel.size} 条`);
+  const requeueSel = el('button', 'ct-btn', '重评选中');
+  requeueSel.disabled = !S.wbSel.size;
+  requeueSel.onclick = async () => {
+    if (!S.wbSel.size) return;
+    requeueSel.disabled = true;
+    try { await wbRequeue({ rowids: [...S.wbSel] }); }
+    catch (e) { requeueSel.disabled = false; dialogNode('重评失败', [el('div', 'err', e.message || String(e))]); }
+  };
+  const headRow = el('div', 'wb-list-head');
+  headRow.append(el('span', 'ct-hint', `共 ${counts[S.wbStatus] ?? rows.length} 条，当前显示 ${rows.length} 条`), selCount, requeueSel);
+  rCard.append(headRow);
+  if (!rows.length) {
+    rCard.append(el('div', 'ct-hint', S.wbStatus === 'failed' ? '没有判分失败的候选。'
+      : (S.wbStatus === 'pending' ? '当前没有等待打分的候选。' : '还没有已完成的候选。')));
+  }
+  for (const row of rows) {
+    const rid = String(row.rowid);
+    const line = el('div', 'wb-row');
+    const cb = el('input');
+    cb.type = 'checkbox'; cb.checked = S.wbSel.has(rid); cb.title = '勾选后可批量重评';
+    cb.onchange = () => {
+      if (cb.checked) S.wbSel.add(rid); else S.wbSel.delete(rid);
+      selCount.textContent = `已选 ${S.wbSel.size} 条`;
+      requeueSel.disabled = !S.wbSel.size;
+    };
+    const main = el('div', 'wb-main');
+    const meta = el('div', 'wb-meta');
+    meta.append(el('b', null, row.name || `群 ${row.code}`), el('span', null, row.who || '(未知)'),
+      el('span', null, fmtTime(row.ts, true)));
+    if (row.score) meta.append(el('span', 'wb-score', `${row.score} 分`));
+    if (row.tries) meta.append(el('span', null, `尝试 ${row.tries} 次`));
+    if (row.err) meta.append(el('span', 'wb-err', row.err));
+    main.append(meta, el('div', 'wb-text', (row.text || '').slice(0, 300)));
+    if (row.why) main.append(el('div', 'ct-hint', '理由：' + row.why));
+    const btn = el('button', 'ct-btn', '重评');
+    btn.type = 'button';
+    btn.title = '重置为待打分，由后台重新调用模型';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try { await wbRequeue({ rowids: [rid] }); }
+      catch (e) { btn.disabled = false; dialogNode('重评失败', [el('div', 'err', e.message || String(e))]); }
+    };
+    line.append(cb, main, btn);
+    rCard.append(line);
+  }
+  const total = counts[S.wbStatus] ?? 0;
+  const offset = S.wbOffset || 0;
+  if (total > 50) {
+    const pager = el('div', 'wb-pager');
+    const prev = el('button', 'ct-btn', '上一页'); prev.disabled = offset <= 0;
+    prev.onclick = () => { S.wbOffset = Math.max(0, offset - 50); viewWorkbench(); };
+    const next = el('button', 'ct-btn', '下一页'); next.disabled = offset + rows.length >= total;
+    next.onclick = () => { S.wbOffset = offset + 50; viewWorkbench(); };
+    pager.append(prev, el('span', 'ct-hint', `第 ${offset + 1}–${offset + rows.length} 条 / 共 ${total} 条`), next);
+    rCard.append(pager);
+  }
+  V.append(rCard);
+}
+
+/* ===== 专题订阅与日报 ===== */
+function topicKeywords(t) {
+  if (Array.isArray(t.keywords)) return t.keywords.map(x => String(x).trim()).filter(Boolean);
+  return String(t.keywords || '').split(/[,，;；\n]+/).map(x => x.trim()).filter(Boolean);
+}
+
+function topicSummary(t) {
+  const kw = topicKeywords(t);
+  const groups = (t.groups || []).map(Number).filter(Boolean);
+  const names = groups.map(code => {
+    const g = (S.groups || []).find(x => x.code === code) || (S.groupsAll || []).find(x => x.code === code);
+    return g && g.name ? g.name : String(code);
+  });
+  const parts = [kw.length ? '关键词：' + kw.join('、') : '不限关键词'];
+  parts.push(names.length ? '群：' + names.slice(0, 4).join('、') + (names.length > 4 ? ` 等 ${names.length} 个` : '') : '全部监控群');
+  parts.push('最低分 ' + (Number(t.min_score) || 0));
+  parts.push(`近 ${Number(t.days) || 7} 天`);
+  return parts.join(' · ');
+}
+
+async function runDigestDialog(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await jpost('/api/digest/run', {});
+    const box = el('div');
+    box.append(el('div', null, '已生成到：' + r.dir));
+    const ul = el('ul');
+    ul.style.cssText = 'margin:8px 0 0;padding-left:18px';
+    for (const f of r.files || []) ul.append(el('li', null, f));
+    box.append(ul);
+    dialogNode('今日日报已生成', [box]);
+  } catch (e) {
+    dialogNode('生成失败', [el('div', 'err', e.message || String(e))]);
+  } finally { if (btn) btn.disabled = false; }
+}
+
+async function viewTopics() {
+  TB.innerHTML = '';
+  if (S.topicOpen) {
+    const back = el('button', 'ct-btn', '← 返回专题列表');
+    back.onclick = () => { S.topicOpen = ''; S.topicHours = 0; S.view = 'topics'; viewTopics(); };
+    const refresh = el('button', 'ct-btn', '刷新');
+    refresh.onclick = () => viewTopics();
+    const daily = el('button', 'ct-btn', '生成今日日报文件');
+    daily.onclick = () => runDigestDialog(daily);
+    TB.append(back, refresh, daily, el('span', 'ct-hint', '专题摘要实时计算；「看上下文」可展开引用对应的原始消息'));
+    let data;
+    try {
+      data = await jget('/api/topic?name=' + encodeURIComponent(S.topicOpen)
+        + (S.topicHours > 0 ? '&hours=' + S.topicHours : ''));
+    } catch (e) {
+      if (S.view !== 'topics') return;
+      V.innerHTML = '';
+      V.append(el('div', 'ct-empty err', '加载专题失败：' + (e.message || e)));
+      return;
+    }
+    if (S.view !== 'topics') return;
+    V.innerHTML = '';
+    const t = data.topic || {};
+    const headCard = card('专题 · ' + (t.name || S.topicOpen));
+    headCard.append(el('div', 'ct-hint', topicSummary(t)));
+    const acts = el('div', 'wb-actions');
+    const hoursSel = el('select', 'ct-select');
+    hoursSel.style.width = '150px';
+    for (const [v, txt] of [[0, `按专题设置（${t.days || 7}天）`], [24, '只看近24小时'], [168, '只看近7天'], [720, '只看近30天']]) hoursSel.append(opt(v, txt));
+    hoursSel.value = S.topicHours || 0;
+    hoursSel.onchange = () => { S.topicHours = +hoursSel.value; viewTopics(); };
+    const dlBtn = el('button', 'ct-btn', '下载 Markdown');
+    dlBtn.onclick = () => downloadText(`专题-${t.name || '摘要'}.md`, data.markdown || '', 'text/markdown;charset=utf-8');
+    acts.append(hoursSel, dlBtn);
+    headCard.append(acts);
+    V.append(headCard);
+    const mdCard = card('专题摘要');
+    const md = el('div', 'agent-bubble md topic-md');
+    md.append(renderMarkdown(data.markdown || ''));
+    mdCard.append(md);
+    V.append(mdCard);
+    const msgCard = card(`引用消息（${data.count || 0} 条，点击「看上下文」回到原消息）`);
+    if (!(data.rows || []).length) msgCard.append(el('div', 'ct-hint', '这个条件下没有命中消息。'));
+    for (const row of data.rows || []) msgCard.append(bubble(row, true, true));
+    V.append(msgCard);
+    observeHitReads();
+    return;
+  }
+  const add = el('button', 'ct-btn ct-btn-primary', '＋ 新建专题');
+  add.onclick = () => openTopicDialog(null);
+  const daily = el('button', 'ct-btn', '生成今日日报文件');
+  daily.onclick = () => runDigestDialog(daily);
+  const refresh = el('button', 'ct-btn', '刷新');
+  refresh.onclick = () => viewTopics();
+  TB.append(add, daily, refresh, el('span', 'ct-hint', '专题保存筛选条件；查看时实时计算摘要与引用消息，不重复存内容'));
+  V.innerHTML = '';
+  const topics = Array.isArray(S.cfg?.topics) ? S.cfg.topics : [];
+  if (!topics.length) {
+    V.append(el('div', 'ct-empty', '还没有专题。点「＋ 新建专题」保存一组关键词 / 群 / 最低分 / 天数，之后可一键看摘要和引用消息。'));
+    return;
+  }
+  const grid = el('div', 'grid2');
+  for (const t of topics) {
+    const c = card(t.name || '未命名专题');
+    c.append(el('div', 'ct-hint', topicSummary(t)));
+    const row = el('div', 'topic-actions');
+    const view = el('button', 'ct-btn ct-btn-primary', '查看摘要');
+    view.onclick = () => { S.topicOpen = t.name; S.topicHours = 0; viewTopics(); };
+    const edit = el('button', 'ct-btn', '编辑');
+    edit.onclick = () => openTopicDialog(t);
+    const del = el('button', 'ct-btn', '删除');
+    del.onclick = async () => {
+      if (!confirm(`删除专题「${t.name}」？`)) return;
+      del.disabled = true;
+      try {
+        const next = (S.cfg.topics || []).filter(x => x.name !== t.name);
+        const r = await jpost('/api/config', { topics: next });
+        S.cfg = r.cfg;
+        showToast('专题已删除');
+        viewTopics();
+      } catch (e) { del.disabled = false; dialogNode('删除失败', [el('div', 'err', e.message || String(e))]); }
+    };
+    row.append(view, edit, del);
+    c.append(row);
+    grid.append(c);
+  }
+  V.append(grid);
+}
+
+async function openTopicDialog(existing) {
+  if (!S.groupsAllReady) { try { await ensureGroupsAll(); } catch (_) {} }
+  const sourceGroups = S.groupsAllReady ? S.groupsAll : (S.groups || []);
+  const old = existing || { name: '', keywords: '', groups: [], min_score: 0, days: 7 };
+  const wrap = el('div', 'topic-form');
+  const mk = (labelText, node, hint) => {
+    const w = el('div', 'field');
+    w.append(el('span', 'ct-label', labelText), node);
+    if (hint) w.append(el('span', 'ct-hint', hint));
+    return w;
+  };
+  const fName = el('input', 'ct-input');
+  fName.value = old.name || ''; fName.placeholder = '例如：AI 工具、API 优惠、独立开发'; fName.maxLength = 40;
+  const fKw = el('input', 'ct-input');
+  fKw.value = topicKeywords(old).join('，'); fKw.placeholder = '多个关键词用逗号分隔，例如：提示词，工作流，部署';
+  const fMin = num(old.min_score == null ? 0 : old.min_score, 0, 100, () => {});
+  const fDays = num(old.days == null ? 7 : old.days, 1, 30, () => {});
+  fMin.style.width = '100px'; fDays.style.width = '100px';
+  const groupBox = el('div', 'topic-groups');
+  const selected = new Set((old.groups || []).map(Number));
+  for (const g of sourceGroups) {
+    const lab = el('label', 'ct-checkbox');
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = selected.has(g.code);
+    cb.onchange = () => { if (cb.checked) selected.add(g.code); else selected.delete(g.code); };
+    lab.append(cb, el('span', null, g.name || `群 ${g.code}`));
+    groupBox.append(lab);
+  }
+  if (!sourceGroups.length) groupBox.append(el('div', 'ct-hint', '还没有群列表数据，可先留空（=全部监控群）。'));
+  wrap.append(mk('专题名称', fName), mk('关键词', fKw, '任意一个关键词命中即可，与群/最低分条件同时生效'),
+    mk('最低分', fMin, '精品分数低于此值的消息不计入'), mk('最近天数', fDays, '1–30 天'),
+    mk('监控群', groupBox, '不勾选 = 全部监控群'));
+  const acts = el('div', 'adv-actions');
+  const save = el('button', 'ct-btn ct-btn-primary', existing ? '保存修改' : '创建专题');
+  save.onclick = async () => {
+    const name = fName.value.trim();
+    if (!name) { showToast('请填写专题名称'); return; }
+    const others = (S.cfg.topics || []).filter(x => !existing || x.name !== existing.name).map(x => x.name);
+    if (others.includes(name)) { showToast('已有同名专题'); return; }
+    const keywords = fKw.value.split(/[,，;；\n]+/).map(x => x.trim()).filter(Boolean);
+    const topic = {
+      name, keywords, groups: [...selected].sort((a, b) => a - b),
+      min_score: Math.max(0, Math.min(100, +fMin.value || 0)),
+      days: Math.max(1, Math.min(30, +fDays.value || 7)),
+    };
+    if (!keywords.length && !topic.groups.length && !topic.min_score) {
+      showToast('至少填写关键词、勾选群或设置最低分之一'); return;
+    }
+    const next = (S.cfg.topics || []).filter(x => !existing || x.name !== existing.name);
+    next.push(topic);
+    save.disabled = true;
+    try {
+      const r = await jpost('/api/config', { topics: next });
+      S.cfg = r.cfg;
+      document.getElementById('dialog').close();
+      showToast('专题已保存');
+      if (S.topicOpen && existing && S.topicOpen === existing.name && existing.name !== name) S.topicOpen = '';
+      if (S.view === 'topics') viewTopics();
+    } catch (e) {
+      save.disabled = false;
+      dialogNode('保存失败', [el('div', 'err', e.message || String(e))]);
+    }
+  };
+  const cancel = el('button', 'ct-btn', '取消');
+  cancel.onclick = () => document.getElementById('dialog').close();
+  acts.append(save, cancel);
+  wrap.append(acts);
+  dialogNode(existing ? '编辑专题' : '新建专题', [wrap]);
+}
+
+/* ===== 首次使用向导 ===== */
+function openExportHelp() {
+  const wrap = el('div', 'setup-help');
+  wrap.append(el('div', null, '首次导出明文工作库：'));
+  const ol = el('ol');
+  ol.style.cssText = 'margin:8px 0;padding-left:20px';
+  for (const line of [
+    '保持 QQ 已登录；如果还没提取解密密钥，先完成「解密 QQ 数据库」步骤。',
+    '双击项目目录里的 export_history.bat，等待全量导出完成。',
+    '回到本页面点顶部「重新检测」。',
+  ]) ol.append(el('li', null, line));
+  wrap.append(ol);
+  wrap.append(el('div', 'ct-hint', '导出只读取 QQ 本机数据，不会发送任何网络请求。'));
+  dialogNode('首次导出方法', [wrap]);
+}
+
+function setupActionButton(step) {
+  const labels = {
+    'settings:cache': '去设置缓存位置', 'settings:decrypt': '去设置解密', 'export_help': '查看导出方法',
+    'view:rules': '去选群', 'settings:ai': '去配置模型', 'settings:qq': '去定位 QQ 目录',
+  };
+  const action = step.action || '';
+  if (!labels[action]) return null;
+  const b = el('button', 'ct-btn' + (step.ok ? '' : ' ct-btn-primary'), step.ok ? '查看' : labels[action]);
+  b.type = 'button';
+  b.onclick = () => {
+    if (action === 'settings:cache') { setSection = 'cache'; openSettings(); }
+    else if (action === 'settings:decrypt' || action === 'settings:qq') { setSection = 'decrypt'; openSettings(); }
+    else if (action === 'settings:ai') { setSection = 'ai'; aiTab = 'score'; openSettings(); }
+    else if (action === 'view:rules') { go('rules'); }
+    else if (action === 'export_help') { openExportHelp(); }
+  };
+  return b;
+}
+
+async function viewSetup() {
+  TB.innerHTML = '';
+  const recheck = el('button', 'ct-btn ct-btn-primary', '重新检测');
+  recheck.onclick = () => viewSetup();
+  TB.append(recheck, el('span', 'ct-hint', '向导只做本机检查，不会修改 QQ 数据'));
+  let info;
+  try {
+    info = await jget('/api/setup?probe=1');
+  } catch (e) {
+    V.innerHTML = '';
+    V.append(el('div', 'ct-empty err', '检测失败：' + (e.message || e)));
+    return;
+  }
+  if (S.view !== 'setup') return;
+  V.innerHTML = '';
+  const steps = info.steps || [];
+  const done = steps.filter(s => s.ok).length;
+  const hero = card(info.ok ? '首次使用配置已就绪' : '首次使用向导');
+  hero.append(el('div', 'setup-progress', `${done} / ${steps.length} 项已就绪`));
+  const bar = el('div', 'setup-bar');
+  const fill = el('div', 'setup-bar-fill');
+  fill.style.width = (steps.length ? Math.round(done / steps.length * 100) : 0) + '%';
+  bar.append(fill);
+  hero.append(bar);
+  hero.append(el('div', 'ct-hint', `工作目录：${info.work || '—'}${info.key_present ? ' · 解密密钥已就绪' : ' · 尚未取得解密密钥'}`));
+  const heroActs = el('div', 'wb-actions');
+  const goHits = el('button', 'ct-btn ct-btn-primary', '进入精品消息');
+  goHits.onclick = () => go('hits');
+  heroActs.append(goHits);
+  const dismissBtn = el('button', 'ct-btn');
+  const syncDismiss = () => {
+    const off = localStorage.getItem('qqsetupdismiss') === '1';
+    dismissBtn.textContent = off ? '恢复首次启动自动打开' : '不再自动打开';
+    dismissBtn.onclick = () => {
+      if (off) {
+        localStorage.removeItem('qqsetupdismiss');
+        showToast('已恢复自动打开向导');
+      } else {
+        localStorage.setItem('qqsetupdismiss', '1');
+        showToast('以后不再自动打开，可随时在左侧「首次向导」进入');
+      }
+      syncDismiss();
+    };
+  };
+  syncDismiss();
+  heroActs.append(dismissBtn);
+  hero.append(heroActs);
+  V.append(hero);
+
+  const stepsBox = el('div', 'setup-steps');
+  for (const step of steps) {
+    const c = el('div', 'setup-step' + (step.ok ? ' ok' : ''));
+    const head = el('div', 'setup-step-head');
+    head.append(el('span', 'setup-dot', step.ok ? '✓' : '!'), el('b', null, step.title),
+      el('span', 'setup-state', step.ok ? '已完成' : '待处理'));
+    c.append(head);
+    c.append(el('div', 'setup-detail', step.detail || ''));
+    const btn = setupActionButton(step);
+    if (btn) {
+      const acts = el('div', 'wb-actions');
+      acts.append(btn);
+      c.append(acts);
+    }
+    stepsBox.append(c);
+  }
+  V.append(stepsBox);
+  V.append(el('div', 'ct-hint', '完成每一步后再点顶部「重新检测」。设置类修改记得在窗口右下角保存。'));
 }
 
 /* ===== 插件：manifest + 沙箱 iframe + postMessage 桥 ===== */
@@ -3028,6 +3924,28 @@ async function renderSettingsSection() {
       c.append(setRow(name + (hint ? `（${hint}）` : ''), i));
     }
     box.append(c);
+    const auto = card('定时备份与每日摘要');
+    const mkSw = (key, name) => {
+      const sw = el('label', 'ct-switch');
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!setCfg[key];
+      sw.append(cb, el('span'), document.createTextNode(' 启用'));
+      cb.onchange = () => { setCfg[key] = cb.checked; markDirty(); };
+      auto.append(setRow(name, sw));
+    };
+    mkSw('backup_auto', '每天自动备份状态');
+    const keep = num(setCfg.backup_keep == null ? 7 : setCfg.backup_keep, 1, 60,
+      (v) => { setCfg.backup_keep = v; markDirty(); });
+    keep.style.width = '90px';
+    auto.append(setRow('保留最近几份备份', keep));
+    mkSw('digest_auto', '到点自动生成每日摘要');
+    const hour = setSelect(Array.from({ length: 24 }, (_, i) => [String(i), `${String(i).padStart(2, '0')}:00`]),
+      String(setCfg.digest_hour == null ? 9 : setCfg.digest_hour),
+      (v) => { setCfg.digest_hour = +v; markDirty(); });
+    auto.append(setRow('每日摘要生成时间', hour));
+    box.append(auto);
+    box.append(el('div', 'ct-hint',
+      '自动备份写到 work/backups/，只含收藏、已读/标签/备注、转写与识别文字等状态，不含 QQ 原始聊天记录。'
+      + '每日摘要写到 work/digests/。定时动作由监控进程在后台执行，改完点右下角保存。'));
     box.append(el('div', 'ct-hint', '监控范围与词表在「监控规则」页改；这里改完要点右下角保存，下一轮自动生效。'));
     return;
   }
@@ -3052,6 +3970,15 @@ async function renderSettingsSection() {
     }
     if (af.today_total != null) c.append(setRow('今日自动下载', `成功 ${af.today_ok ?? 0} 张 / 尝试 ${af.today_total} 张`));
     box.append(c);
+    const ocr = card('图片文字识别（OCR）服务');
+    const ocrUrl = el('input', 'ct-input');
+    ocrUrl.value = setCfg.ocr_url || '';
+    ocrUrl.placeholder = '默认 http://127.0.0.1:1224（本机 Umi-OCR）';
+    ocrUrl.style.width = '320px';
+    ocrUrl.oninput = () => { setCfg.ocr_url = ocrUrl.value.trim(); markDirty(); };
+    ocr.append(setRow('Umi-OCR HTTP 接口地址', ocrUrl));
+    box.append(ocr);
+    box.append(el('div', 'ct-hint', '图片文字识别默认只走本机 Umi-OCR，不联网；留空即用 http://127.0.0.1:1224。识别在「图片墙」页按需触发。'));
     box.append(el('div', 'ct-hint', '只处理「监控规则」里勾选的群、且只处理开启之后新落库的图片消息：每张图最多请求一次（先匿名直链，被拒才带只读取得的 rkey），失败的不会自动重试（仍可手动点占位图重试）。开启期间监控进程会向 QQ 图床发请求，请留意频率与风控；关闭后立即停止。改完点右下角保存，下一轮生效。'));
     return;
   }
@@ -3261,7 +4188,7 @@ async function renderSettingsSection() {
     return;
   }
   const c = card('关于');
-  c.append(setRow('版本', 'QQ 消息台 1.7.0（界面仿 CipherTalk 2026.1020）'));
+  c.append(setRow('版本', 'QQ 消息台 1.5.0-oss（界面仿 CipherTalk 2026.1020）'));
   c.append(setRow('项目目录', 'E:\\all_data\\整理资料\\qq监控'));
   c.append(setRow('说明文档', '同目录 使用说明.md'));
   c.append(setRow('数据口径', '只统计本机 QQ 同步到这台机器的消息；候选队列从监控器启动时开始装'));
@@ -3625,6 +4552,33 @@ function renderAiScore(box) {
     rows.append(r);
   }
   left.append(rows);
+  left.append(el('label', 'ct-label', '判定提示词（留空用内置默认；需保留 JSON 输出要求，含 {、score、why）'));
+  const pta = el('textarea', 'ct-textarea');
+  pta.rows = 8;
+  pta.value = (S.cfg && S.cfg.score_prompt) || '';
+  pta.placeholder = '留空即使用内置默认判定提示词；完整默认内容可在「打分工作台」页点「填入默认」查看。';
+  left.append(pta);
+  const pacts = el('div', 'ai-acts');
+  const psave = el('button', 'ct-btn', '保存判定提示词');
+  psave.onclick = async () => {
+    psave.disabled = true;
+    const r = await fetch('/api/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ score_prompt: pta.value.trim() }),
+    }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
+    psave.disabled = false;
+    if (r.ok) {
+      S.cfg = r.cfg || S.cfg;
+      if (setCfg) setCfg.score_prompt = r.cfg ? r.cfg.score_prompt : pta.value.trim();
+      showToast(pta.value.trim() ? '判定提示词已保存' : '已清空，恢复内置默认提示词');
+    } else {
+      dialog('保存失败', `<span class="err">${r.error || '未知错误'}</span>`);
+    }
+  };
+  const pdef = el('button', 'ct-btn', '清空用默认');
+  pdef.onclick = () => { pta.value = ''; };
+  pacts.append(psave, pdef);
+  left.append(pacts);
   left.append(el('label', 'ct-label', '自检样本'));
   const ta = el('textarea', 'ct-textarea');
   ta.rows = 3;
@@ -3638,13 +4592,13 @@ function renderAiScore(box) {
     run.textContent = '模型响应中…';
     const r = await fetch('/api/score_test', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: ta.value }),
+      body: JSON.stringify({ text: ta.value, prompt: pta.value.trim() }),
     }).then((x) => x.json()).catch((e) => ({ ok: false, error: String(e) }));
     run.disabled = false;
     run.textContent = '跑一次打分自检';
     out.style.display = '';
     out.textContent = r.ok
-      ? `分数 ${r.score}｜理由 ${r.why}｜用时 ${r.secs}s\n地址 ${r.base}｜模型 ${r.model}`
+      ? `分数 ${r.score}${r.missing ? '（模型漏答此条）' : ''}｜理由 ${r.why}｜用时 ${r.secs}s\n地址 ${r.base}｜模型 ${r.model}｜提示词 ${r.prompt_used ? '自定义' : '内置默认'}`
       : '不通：' + r.error;
   };
   left.append(run, out);
@@ -3769,12 +4723,73 @@ function dialog(title, html) {
   if (!dlg.open) dlg.showModal();
 }
 
+function dialogNode(title, nodes) {
+  document.getElementById('dialogTitle').textContent = title;
+  const body = document.getElementById('dialogBody');
+  body.innerHTML = '';
+  for (const n of nodes) if (n) body.append(n);
+  const dlg = document.getElementById('dialog');
+  if (!dlg.open) dlg.showModal();
+}
+
+function openAdvDialog() {
+  const wrap = el('div', 'adv-form');
+  const mk = (labelText, value, placeholder) => {
+    const lab = el('label', 'field');
+    lab.append(el('span', 'ct-label', labelText));
+    const inp = el('input', 'ct-input');
+    inp.value = value || '';
+    inp.placeholder = placeholder || '';
+    lab.append(inp);
+    wrap.append(lab);
+    return inp;
+  };
+  const who = mk('发送者', S.adv.who, '按发送者昵称包含匹配');
+  const note = mk('备注关键词', S.adv.note, '按你写的备注内容匹配');
+  const row = el('div', 'adv-dates');
+  const mkDate = (labelText, value) => {
+    const lab = el('label', 'field');
+    lab.append(el('span', 'ct-label', labelText));
+    const inp = el('input', 'ct-input');
+    inp.type = 'date';
+    inp.value = value || '';
+    lab.append(inp);
+    row.append(lab);
+    return inp;
+  };
+  const from = mkDate('开始日期', S.adv.date_from);
+  const to = mkDate('结束日期', S.adv.date_to);
+  wrap.append(row);
+  const acts = el('div', 'adv-actions');
+  const apply = el('button', 'ct-btn ct-btn-primary', '应用筛选');
+  apply.onclick = () => {
+    S.adv = { who: who.value.trim(), note: note.value.trim(), date_from: from.value, date_to: to.value };
+    S.hitCursor = null;
+    S.offset = 0;
+    document.getElementById('dialog').close();
+    paint();
+  };
+  const clear = el('button', 'ct-btn', '清空条件');
+  clear.onclick = () => {
+    S.adv = { who: '', note: '', date_from: '', date_to: '' };
+    S.hitCursor = null;
+    S.offset = 0;
+    document.getElementById('dialog').close();
+    paint();
+  };
+  acts.append(apply, clear);
+  wrap.append(acts);
+  wrap.append(el('div', 'ct-hint', '发送者、备注和日期范围会与顶栏的群/时间/最低分/关键词一起生效。'));
+  dialogNode('高级筛选', [wrap]);
+}
+
 /* ===== 主流程 ===== */
 const VIEWS = { hits: viewHits, saved: viewSaved, stream: () => viewStream(false), rules: viewRules, logs: viewLogs,
-                reports: viewReports, status: viewStatus, agent: viewAgent, mcp: viewMcp, api: viewApi, media: viewMedia };
+                reports: viewReports, status: viewStatus, agent: viewAgent, mcp: viewMcp, api: viewApi, media: viewMedia,
+                workbench: viewWorkbench, topics: viewTopics, setup: viewSetup };
 const TITLES = { hits: '精品消息', saved: '我的收藏', stream: '群消息流', rules: '监控规则', logs: '运行日志',
                  reports: '报表与诊断', status: '运行状态', agent: 'CT-Agent', mcp: 'MCP & Skills', api: '本机 API',
-                 media: '图片墙' };
+                 media: '图片墙', workbench: '打分工作台', topics: '专题日报', setup: '首次向导' };
 
 /* 选中项背后的白色胶囊按 offsetTop 平移，复刻宿主 Tabs.Indicator 的滑动效果 */
 function moveIndicator() {
@@ -3845,7 +4860,13 @@ async function boot() {
   const gq = +(new URLSearchParams(location.search).get('group') || 0);
   if (gq && S.groups.some(g => g.code === gq)) S.group = gq;
   const hp = location.hash.slice(1);
-  if (hp.startsWith('plugin:') && pluginViews().some(v => v.key === hp)) S.view = hp;
+  if (TITLES[hp] || (hp.startsWith('plugin:') && pluginViews().some(v => v.key === hp))) S.view = hp;
+  if (!hp && localStorage.getItem('qqsetupdismiss') !== '1') {
+    try {
+      const setup = await jget('/api/setup?probe=0');
+      if (setup && !setup.ok) S.view = 'setup';
+    } catch (_) { /* 向导探测失败不影响主界面 */ }
+  }
   renderChips();
   await paint();
   refreshUserStats().catch(() => {});
